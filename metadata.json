@@ -1,0 +1,6 @@
+{
+  "name": "ZyroPlayer",
+  "description": "Local-first native Android video and music player with Media3 ExoPlayer, background MediaSession playback, playlists, and SAF folder browsing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,978 @@
+MASTER BUILD SPECIFICATION — ZYROPLAYER
+
+A complete, native Android video player and music player
+
+Act as a senior Android engineer, multimedia systems architect, Kotlin specialist, and professional mobile UI/UX designer.
+
+Your task is to DESIGN, BUILD, IMPLEMENT, AND VERIFY a complete Android media player named ZyroPlayer.
+
+This is not a UI mockup, design prototype, landing page, or demonstration. It must be a genuinely functional Android application that scans local media, plays video and audio, manages playlists, handles playback controls, remembers playback state, and works with Android's storage and media-session systems.
+
+Do not stop after generating the home screen. Build the entire application, connect every screen to real functionality, and verify the important user journeys.
+
+---
+
+1. PRODUCT IDENTITY AND OWNERSHIP
+
+Application name: ZyroPlayer
+Package name: com.zyroplayer.app
+Platform: Native Android
+Language: Kotlin
+UI framework: Jetpack Compose
+Architecture: Single-activity, single-module Android application compatible with Google AI Studio's native Android project environment.
+
+This application belongs to its creator.
+
+Creator credit:
+
+- Creator/developer: EXE.SHAHID
+- Instagram: @xtshahid
+- Instagram URL: https://www.instagram.com/xtshahid/
+
+Display the creator credit in the About section.
+
+When the user taps @xtshahid, open the Instagram profile using an Android ACTION_VIEW intent, with a browser fallback.
+
+Never credit the application to an AI, AI Studio, Gemini, or an AI-generated developer identity. Do not insert another developer's branding, advertisements, or promotional content.
+
+Do not copy VLC's name, logo, interface branding, or proprietary artwork. ZyroPlayer must have its own visual identity.
+
+Product principles:
+
+- Free.
+- No advertisements.
+- No subscription.
+- No account registration.
+- No mandatory internet connection.
+- No unnecessary analytics.
+- Local-first and privacy-focused.
+- No cloud dependency for local media playback.
+
+---
+
+2. TECHNICAL ARCHITECTURE
+
+Use a maintainable architecture with clear separation of responsibilities.
+
+Recommended components:
+
+1. Jetpack Compose for all application screens.
+2. AndroidX Media3 ExoPlayer for video and audio playback.
+3. Media3 UI components where appropriate, with fully custom Compose controls where necessary.
+4. Media3 MediaSession and MediaSessionService for background music playback, media notifications, headset controls, and external media controllers.
+5. MediaStore for discovering local videos, audio, and images.
+6. Storage Access Framework for user-selected folders and files.
+7. Room for persistent application data.
+8. DataStore for settings and preferences.
+9. Kotlin Coroutines and Flow for asynchronous operations and reactive UI state.
+10. Android lifecycle-aware components for correct player ownership and cleanup.
+
+Use a repository pattern:
+
+- MediaRepository
+- VideoRepository
+- AudioRepository
+- PlaylistRepository
+- FavoritesRepository
+- PlaybackHistoryRepository
+- SettingsRepository
+
+Keep playback engines separate from UI components.
+
+Create independent modules/classes within the single application module:
+
+- MainActivity
+- AppNavigation
+- HomeScreen
+- VideoScreen
+- MusicScreen
+- BrowseScreen
+- PlaylistScreen
+- SettingsScreen
+- VideoPlayerScreen
+- AudioPlayerScreen
+- VideoPlaybackManager
+- AudioPlaybackService
+- MediaScanner
+- MediaStoreRepository
+- PlaylistManager
+- PlaybackStateManager
+- PermissionManager
+- ThemeManager
+
+These are architectural responsibilities, not permission to create fake placeholder screens.
+
+Use current stable, mutually compatible AndroidX dependencies. Keep all Media3 modules on the same version. Verify dependency availability before using a library. Do not invent APIs or dependency coordinates.
+
+Do not introduce unnecessary native code, custom NDK builds, backend services, Firebase, or external servers.
+
+If a feature requires a native library that the build environment cannot support, explain the limitation and implement a working alternative instead of producing broken code.
+
+---
+
+3. DESIGN SYSTEM — PROFESSIONAL ZYROPLAYER IDENTITY
+
+The application must look like a carefully designed commercial media player.
+
+Visual direction: minimal, cinematic, modern, sophisticated, functional.
+
+Avoid:
+
+- Cheap template designs.
+- Excessive gradients.
+- Excessive glow and bloom.
+- Random decorative circles.
+- Unnecessary animations.
+- Oversized icons.
+- Excessive rounded cards.
+- Too many buttons.
+- Unnecessary empty spaces.
+- Generic AI-generated dashboard layouts.
+
+Colour palette
+
+Use this foundation:
+
+- Main background: #090B12
+- Primary surface: #151A27
+- Secondary surface: #20283A
+- Primary accent: #9275FF
+- Secondary accent: #45C8FF
+- Main text: #FFFFFF
+- Secondary text: #A8B0C3
+- Dividers: #30394D
+
+Use purple for important actions and cyan sparingly for secondary information.
+
+Keep typography clear, readable, and consistent.
+
+Use a consistent spacing system, proper alignment, accessible touch targets, and restrained motion.
+
+Navigation
+
+Use five bottom navigation destinations:
+
+1. Home
+2. Video
+3. Music
+4. Browse
+5. Settings
+
+Use simple icons and short labels. Show the selected destination clearly.
+
+Do not create duplicate destinations for the same functionality.
+
+Playlists should be accessible directly from the Music section and Home.
+
+The bottom navigation must not appear inside the fullscreen video player.
+
+Splash screen
+
+Create a branded native Android splash screen using the ZyroPlayer identity.
+
+- Dark background.
+- Centered application icon.
+- Clean composition.
+- Short, smooth transition.
+- No fake loading percentage.
+- No unnecessary loading screen.
+
+---
+
+4. HOME SCREEN
+
+Create a useful media dashboard, not a decorative dashboard.
+
+Include:
+
+- ZyroPlayer logo and name.
+- Search button.
+- Recently played media.
+- Continue watching.
+- Recently added videos.
+- Recently played music.
+- Quick access to Videos, Music, Folders, and Playlists.
+- A compact Now Playing section when music is active.
+
+Every media item must be loaded from actual device media data.
+
+If the library is empty, show a clean empty state with an action to grant access or browse folders.
+
+Do not use fake sample songs, fake video thumbnails, or fabricated media statistics.
+
+---
+
+5. VIDEO LIBRARY
+
+Implement a complete local video library.
+
+Video discovery
+
+Scan videos using MediaStore.
+
+Retrieve available metadata:
+
+- Video title.
+- Display name.
+- File name.
+- Duration.
+- File size.
+- Resolution.
+- MIME type.
+- Date added.
+- Date modified.
+- Folder name.
+- Content URI.
+- Available thumbnail.
+
+Display videos in a professional grid/list interface.
+
+Allow the user to switch between grid and list views.
+
+Video organization
+
+Provide:
+
+- All videos.
+- Recently added.
+- Recently played.
+- Continue watching.
+- Favorites.
+- Folders.
+- Search.
+- Sorting by name.
+- Sorting by date.
+- Sorting by duration.
+- Sorting by size.
+- Ascending and descending order.
+
+Provide a media information screen with available technical details.
+
+Support long-press selection for multi-select actions.
+
+Actions:
+
+- Play.
+- Add to favorites.
+- Add to playlist.
+- Share.
+- View information.
+- Remove from application history.
+
+Never delete a user's original media file without explicit confirmation and the appropriate Android permission.
+
+---
+
+6. VIDEO PLAYBACK ENGINE
+
+Use AndroidX Media3 ExoPlayer as the primary playback engine.
+
+The player must be a real player, not a simulated playback interface.
+
+Implement a dedicated fullscreen video player.
+
+Essential playback controls
+
+Include:
+
+- Play/Pause.
+- Seek bar.
+- Current playback time.
+- Total duration.
+- Previous video.
+- Next video.
+- Playback speed.
+- Audio track selection.
+- Subtitle selection.
+- Screen orientation.
+- Screen size/aspect ratio.
+- More options.
+
+Keep the primary controls minimal and hide secondary controls inside a clean menu.
+
+Playback gestures
+
+Implement:
+
+Single tap: Show or hide controls.
+
+Double tap on left side: Rewind 10 seconds.
+
+Double tap on right side: Forward 10 seconds.
+
+Long press: Temporarily play at 2× speed while held, then restore the previously selected playback speed when released.
+
+Horizontal swipe on seek area: Allow accurate seeking without accidental playback toggles.
+
+Make gestures reliable and prevent conflicts between tapping, dragging, and long-pressing.
+
+Show subtle feedback for seeking and temporary 2× playback.
+
+Playback speed
+
+Provide sensible playback speeds:
+
+0.25×, 0.5×, 0.75×, 1×, 1.25×, 1.5×, 1.75×, 2×.
+
+Persist the user's selected speed where appropriate.
+
+Do not confuse the temporary long-press speed with the permanently selected speed.
+
+Screen size
+
+Provide three clear display modes:
+
+- Fit: Preserve the full video image.
+- Fill: Fill the available display area while preserving aspect ratio where possible.
+- Zoom: Crop/scale to fill the screen.
+
+Use the correct Media3 video scaling APIs and test each mode.
+
+Audio tracks
+
+Where the media and decoder expose multiple audio tracks, allow users to:
+
+- View available audio tracks.
+- Select a track.
+- Switch language when available.
+- Return to automatic selection.
+
+Do not display fake track options.
+
+Subtitles
+
+Support available embedded subtitle tracks.
+
+Allow users to load external subtitle files through Android's document picker.
+
+Support subtitle formats that the selected playback engine actually supports, including applicable formats such as:
+
+- SRT.
+- VTT.
+- TTML.
+- SSA/ASS, where supported.
+
+Provide:
+
+- Subtitle on/off.
+- Subtitle selection.
+- Subtitle language selection.
+- Subtitle size.
+- Subtitle position where supported.
+- Subtitle delay adjustment where supported.
+- External subtitle loading.
+
+Preserve access to user-selected subtitle files using persistable URI permissions where appropriate.
+
+Additional video functions
+
+Implement:
+
+- Resume from last position.
+- Remember playback progress.
+- Ask whether to resume or restart when appropriate.
+- Video bookmarks.
+- Playback history.
+- Repeat one.
+- Repeat all.
+- Playback queue.
+- Sleep timer.
+- Screen rotation control.
+- Fullscreen immersive mode.
+- Picture-in-Picture when supported.
+- Audio-only background playback where supported.
+- Screen stays awake while video is actively playing.
+- Proper pause/resume on interruptions.
+- Hardware decoding where available.
+- Software fallback only when supported and appropriate.
+
+Video information
+
+Display available:
+
+- Resolution.
+- Frame rate.
+- Bitrate.
+- Video codec.
+- Audio codec.
+- Container.
+- File size.
+- Duration.
+
+Never fabricate unavailable metadata.
+
+Video playback stability
+
+Handle:
+
+- Unsupported formats.
+- Corrupt files.
+- Missing files.
+- Permission revocation.
+- Decoder initialization failure.
+- Surface recreation.
+- Activity recreation.
+- Orientation changes.
+- Audio focus interruptions.
+- Device sleep.
+- App backgrounding.
+- Playback errors.
+
+Show understandable error messages and a retry action.
+
+Do not crash when a file cannot be played.
+
+---
+
+7. MUSIC LIBRARY
+
+Create a complete music player, not just an audio file list.
+
+Music discovery
+
+Scan local audio through MediaStore.
+
+Retrieve:
+
+- Song title.
+- Artist.
+- Album.
+- Duration.
+- Album artwork.
+- File name.
+- Folder.
+- File size.
+- MIME type.
+- Date added.
+- Content URI.
+
+Support audio files that the playback engine and device actually decode.
+
+Organize the library into:
+
+- All songs.
+- Albums.
+- Artists.
+- Folders.
+- Recently played.
+- Recently added.
+- Favorites.
+- Playlists.
+
+Provide search and sorting.
+
+Music player screen
+
+Create a polished Now Playing screen.
+
+Include:
+
+- Album artwork.
+- Song title.
+- Artist.
+- Album.
+- Playback progress.
+- Current time.
+- Total duration.
+- Play/Pause.
+- Previous.
+- Next.
+- Shuffle.
+- Repeat.
+- Queue access.
+- Favorite button.
+- More actions.
+
+Use artwork from the actual file metadata when available.
+
+If artwork is missing, use a tasteful branded placeholder. Never use random images.
+
+Queue functionality
+
+Queue management is essential.
+
+When the user taps a song from an album, artist, folder, search result, or All Songs, create a queue from the appropriate selected collection.
+
+Implement:
+
+- Automatic next-song playback.
+- Previous song.
+- Next song.
+- Add to queue.
+- Play next.
+- Remove from queue.
+- Clear queue.
+- Reorder queue.
+- Shuffle queue.
+- Repeat one.
+- Repeat all.
+- Queue persistence.
+
+When a song finishes, automatically advance to the next available item.
+
+Do not stop playback after the first song unless the queue has ended or the user explicitly stops playback.
+
+Previous/Next must operate on the actual active queue, not merely update the displayed song title.
+
+Handle playlist changes while playback is active.
+
+Music enhancements
+
+Implement where supported:
+
+- Gapless playback.
+- Sleep timer.
+- Audio focus management.
+- Headphone unplug detection.
+- Bluetooth media controls.
+- Lock-screen controls.
+- Notification controls.
+- Embedded artwork.
+- Metadata editing only if the storage permission and file-writing process are correctly implemented.
+- Lyrics display for available embedded or user-selected lyrics.
+- Equalizer using supported Android audio effects, with graceful fallback if unavailable.
+
+Do not claim that an equalizer or audio effect is active unless it is actually connected to the audio session.
+
+---
+
+8. BACKGROUND AUDIO AND MEDIA SESSION
+
+Background playback must work correctly.
+
+Use Media3 MediaSessionService.
+
+The player must continue music playback when:
+
+- The user leaves the app.
+- The screen turns off.
+- The user opens another application.
+- The user locks the phone.
+
+Provide an Android media notification with:
+
+- Song title.
+- Artist.
+- Artwork when available.
+- Previous.
+- Play/Pause.
+- Next.
+
+Integrate with:
+
+- Bluetooth headset buttons.
+- Wired headset controls.
+- Android media controls.
+- Lock-screen media controls.
+- Audio focus.
+- Audio becoming noisy events.
+- Appropriate foreground service behavior.
+
+Ensure the player is released correctly when playback is stopped and the service is no longer required.
+
+Persist the active queue and playback state so that the app can recover sensibly after process recreation.
+
+Never create multiple competing ExoPlayer instances for the same audio session.
+
+---
+
+9. BROWSE AND FILE MANAGEMENT
+
+Create a practical file browser.
+
+Include:
+
+- Internal storage.
+- User-selected folders.
+- Videos.
+- Music.
+- Downloads.
+- Recently added.
+- Favorites.
+
+Use Android Storage Access Framework for folder access and file selection.
+
+Respect Android scoped storage.
+
+Do not request unrestricted storage access unless there is a genuine, justified requirement and the Play policy implications are understood.
+
+Provide:
+
+- Folder navigation.
+- File details.
+- Search.
+- Sorting.
+- Open with ZyroPlayer.
+- Share.
+- Add to playlist.
+- Add to favorites.
+
+Do not show a folder as accessible if permission has not been granted.
+
+If a folder is selected by the user, persist its URI permission where Android permits it.
+
+Do not pretend that SMB, FTP, SFTP, NFS, DLNA, or UPnP network browsing works unless the necessary implementation and dependencies are genuinely present.
+
+If network streaming is implemented, support direct HTTP/HTTPS media URLs and applicable HLS/DASH streams through Media3. Validate URLs and report connection failures clearly.
+
+---
+
+10. PLAYLISTS AND FAVORITES
+
+Implement persistent playlists using Room.
+
+Users must be able to:
+
+- Create playlists.
+- Rename playlists.
+- Delete playlists.
+- Add songs.
+- Remove songs.
+- Reorder songs.
+- Play a playlist.
+- Shuffle a playlist.
+- Add videos to supported video playlists.
+- Add and remove favorites.
+
+Playlists must survive application restarts.
+
+Deleting a playlist must never delete the original media files.
+
+If a media file is moved or deleted outside the app, handle the missing item gracefully.
+
+---
+
+11. SETTINGS
+
+Keep Settings clean and useful.
+
+Sections:
+
+Appearance
+
+- Dark theme.
+- Light theme.
+- Follow system.
+- Accent colour if implemented properly.
+- Grid/list preference.
+
+Video
+
+- Default playback speed.
+- Resume behavior.
+- Default screen size.
+- Gesture preferences.
+- Orientation preference.
+
+Audio
+
+- Audio resume behavior.
+- Default shuffle/repeat behavior.
+- Equalizer access when supported.
+- Sleep timer defaults.
+
+Media Library
+
+- Rescan library.
+- Folder access.
+- Media visibility.
+- Sorting defaults.
+
+About
+
+- ZyroPlayer version.
+- Application information.
+- Developer credit: EXE.ZYRON.
+- Instagram: @xtshahid.
+
+Do not create unnecessary settings that have no effect.
+
+---
+
+12. ANDROID PERMISSIONS AND COMPATIBILITY
+
+Support modern Android versions and scoped storage correctly.
+
+Implement runtime permissions according to Android API level.
+
+Consider:
+
+- READ_MEDIA_VIDEO.
+- READ_MEDIA_AUDIO.
+- READ_MEDIA_IMAGES only where image access is needed.
+- READ_MEDIA_VISUAL_USER_SELECTED on applicable Android versions.
+- READ_EXTERNAL_STORAGE only for older Android versions where needed.
+- POST_NOTIFICATIONS where applicable.
+- Foreground service permissions and types where required.
+
+Important:
+
+- Do not treat partial photo/video access as full library access.
+- Do not request permissions that are not needed.
+- Handle denied permissions gracefully.
+- Explain why access is needed.
+- Provide a route to Android settings if permission is permanently denied.
+- Refresh media data when permissions change.
+
+Handle Android edge-to-edge layouts correctly.
+
+Use proper WindowInsets handling so status bar icons, display cutouts, navigation bars, and application content never overlap.
+
+Fullscreen video must manage system bars independently from normal application screens.
+
+Test on Android 16 behavior as well as supported older versions.
+
+---
+
+13. PERFORMANCE AND RESOURCE MANAGEMENT
+
+The application must be suitable for normal Android phones, including devices with 8 GB RAM.
+
+Implement:
+
+- Lazy loading of media lists.
+- Efficient thumbnail loading.
+- Thumbnail caching.
+- Background scanning.
+- Database pagination for large libraries.
+- Coroutines for disk and metadata work.
+- Lifecycle-aware collection.
+- Proper player release.
+- Proper service lifecycle.
+- Memory-safe artwork handling.
+- No unnecessary full-library reload after every navigation.
+- No blocking operations on the main thread.
+
+Avoid memory leaks and duplicate media observers.
+
+Do not decode every full-resolution thumbnail simultaneously.
+
+Do not recreate the playback engine on every Compose recomposition.
+
+---
+
+14. DESIGN QUALITY REQUIREMENTS
+
+The app must feel like one coherent product.
+
+Create:
+
+- Consistent navigation.
+- Consistent typography.
+- Proper hierarchy.
+- Professional media cards.
+- High-quality empty states.
+- Smooth but restrained transitions.
+- Clear playback feedback.
+- Proper loading indicators.
+- Error states with useful actions.
+- Responsive layouts for different screen sizes.
+
+Use custom Compose components for reusable elements.
+
+The player screen must prioritize the actual video or album artwork, not decorative UI.
+
+Controls should be easy to reach with one hand.
+
+Avoid putting every available feature on the main screen. Keep advanced functions in context menus or secondary panels.
+
+---
+
+15. ERROR HANDLING — ABSOLUTELY REQUIRED
+
+Implement real error handling for:
+
+- Missing media files.
+- Unsupported codecs.
+- Unsupported containers.
+- Invalid media URIs.
+- Storage permission denial.
+- Corrupt metadata.
+- Empty libraries.
+- Decoder failures.
+- Network timeout.
+- Unsupported streams.
+- Missing subtitles.
+- Missing artwork.
+- Playback interruptions.
+- Audio focus loss.
+- Service disconnection.
+- Database failures.
+- Activity recreation.
+- App process recreation.
+
+Show useful messages instead of crashing.
+
+Never swallow every exception silently.
+
+Never show a fake success message.
+
+Never display playback progress if playback is not actually occurring.
+
+Never show an audio track or subtitle as selected unless the engine confirms that selection.
+
+---
+
+16. STRICT NEGATIVE PROMPT — DO NOT DO THESE THINGS
+
+DO NOT:
+
+1. Build only a UI prototype.
+2. Build a web application instead of a native Android app.
+3. Use fake media data.
+4. Use fake playback controls.
+5. Use hardcoded sample songs.
+6. Use random images as album artwork.
+7. Create buttons that do nothing.
+8. Add settings that do not change application behavior.
+9. Create duplicate playback engines.
+10. Start a new ExoPlayer instance on every screen recomposition.
+11. Release the player while active playback still needs it.
+12. Break audio playback when the user opens the video screen.
+13. Stop music when the user leaves the app.
+14. Break the queue when a song finishes.
+15. Display incorrect playback progress.
+16. Ignore Android storage permissions.
+17. Request unnecessary permissions.
+18. Use deprecated storage APIs as the primary implementation.
+19. Ignore Android edge-to-edge behavior.
+20. Allow system status bar icons to cover application text.
+21. Force fullscreen mode on normal library screens.
+22. Break fullscreen video when returning from another activity or screen.
+23. Invent unsupported codec support.
+24. Claim 4K, 8K, HDR, Dolby, DTS, or hardware decoding support without actual device/engine capability.
+25. Promise that every file format works on every phone.
+26. Copy proprietary VLC source code or assets without complying with their licenses.
+27. Add advertisements, subscriptions, account registration, or tracking.
+28. Add unnecessary animations, glowing buttons, excessive gradients, or generic AI-style design.
+29. Leave TODO placeholders for essential features.
+30. Leave unimplemented features presented as completed features.
+31. Hide build errors or ignore compiler warnings that reveal real defects.
+32. Modify a working feature to fix an unrelated problem without testing the effect.
+
+If a requested feature cannot be supported in the current environment, document the limitation and implement the best functional alternative.
+
+---
+
+17. BUILD AND VERIFICATION REQUIREMENTS
+
+Do not consider the project complete merely because the home screen renders.
+
+Build and verify the application.
+
+At minimum, perform these checks:
+
+Test A — First launch
+
+- Application opens.
+- Splash screen works.
+- Permissions are requested correctly.
+- Denying permissions does not crash the app.
+
+Test B — Video library
+
+- Real device videos appear.
+- Thumbnails load.
+- Search works.
+- Sorting works.
+- Opening a video launches the actual player.
+
+Test C — Video playback
+
+- Play and pause work.
+- Seeking works.
+- Double-tap seeking works.
+- Long-press 2× works.
+- Speed restores correctly after releasing.
+- Screen size options work.
+- Audio track selection works when multiple tracks exist.
+- Subtitle selection works when subtitles exist.
+- Fullscreen works.
+- Back navigation works.
+- Playback errors do not crash the application.
+
+Test D — Music library
+
+- Real audio files appear.
+- Song metadata is correct.
+- Artwork appears when available.
+- Songs play.
+
+Test E — Music queue
+
+- Selecting a collection creates the correct queue.
+- Next works.
+- Previous works.
+- Automatic next-song playback works.
+- Shuffle works.
+- Repeat one works.
+- Repeat all works.
+- Queue survives normal navigation.
+
+Test F — Background audio
+
+- Music continues when the app is minimized.
+- Lock-screen controls work.
+- Notification controls work.
+- Headphone unplug behavior works.
+- Audio focus interruptions are handled.
+
+Test G — Persistence
+
+- Favorites survive restart.
+- Playlists survive restart.
+- Playback history survives restart.
+- Settings survive restart.
+- Resume position is restored where appropriate.
+
+Test H — UI and compatibility
+
+- Status bar never overlaps text.
+- Navigation bar never overlaps controls.
+- Fullscreen video hides system bars appropriately.
+- Screen rotation does not crash playback.
+- Different screen sizes render correctly.
+
+Test I — Stability
+
+- No crash on empty media library.
+- No crash on unsupported files.
+- No crash after permission revocation.
+- No duplicate playback service.
+- No obvious memory leaks.
+- No broken navigation.
+
+---
+
+18. FINAL DELIVERY
+
+Generate the complete working project.
+
+Before declaring completion:
+
+1. Inspect all generated source files.
+2. Verify that all referenced classes and resources exist.
+3. Verify dependency versions and imports.
+4. Build the debug application.
+5. Fix compilation errors.
+6. Fix resource linking errors.
+7. Fix manifest errors.
+8. Fix runtime crashes discovered during testing.
+9. Test the core playback flows.
+10. Verify that all visible buttons have real actions.
+
+Provide a final implementation summary showing:
+
+- Completed features.
+- Features tested successfully.
+- Features that require a physical device to verify.
+- Unsupported formats or device-dependent limitations.
+- Any remaining known issues.
+
+Do not claim that a test passed if it was not actually performed.
+
+The final product must be a coherent, functional, professionally designed Android application called ZyroPlayer.
+
+Final ownership requirement: The application must display "ZyroPlayer" as the product and "EXE.ZYRON" as its creator credit, with a working Instagram link to @xtshahid.
+
+Build the actual application now. Do not respond with only an implementation plan.

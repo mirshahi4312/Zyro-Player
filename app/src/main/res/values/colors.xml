@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="zyro_bg">#090B12</color>
+    <color name="zyro_surface">#151A27</color>
+    <color name="zyro_surface_secondary">#20283A</color>
+    <color name="zyro_primary">#9275FF</color>
+    <color name="zyro_secondary">#45C8FF</color>
+    <color name="zyro_splash_bg">#090D18</color>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+</resources>
