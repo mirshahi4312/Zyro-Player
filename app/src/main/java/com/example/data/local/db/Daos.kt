@@ -104,11 +104,18 @@ interface PlaybackHistoryDao {
     @Query("SELECT * FROM playback_history WHERE mediaType = :mediaType ORDER BY lastPlayedAt DESC")
     fun observeHistoryByType(mediaType: String): Flow<List<PlaybackHistoryEntity>>
 
-    @Query("SELECT * FROM playback_history WHERE mediaType = 'VIDEO' AND lastPositionMs > 3000 AND (durationMs <= 0 OR lastPositionMs < durationMs - 5000) ORDER BY lastPlayedAt DESC")
+    @Query("SELECT * FROM playback_history WHERE mediaType = 'VIDEO' AND explicitlyRestarted = 0 AND lastPositionMs > 3000 AND (durationMs <= 0 OR lastPositionMs < durationMs - 5000) ORDER BY lastPlayedAt DESC")
     fun observeContinueWatching(): Flow<List<PlaybackHistoryEntity>>
 
     @Query("SELECT * FROM playback_history WHERE mediaUri = :mediaUri")
     suspend fun getHistoryForUri(mediaUri: String): PlaybackHistoryEntity?
+
+    @Query("SELECT * FROM playback_history WHERE mediaType = :mediaType AND fileName = :fileName AND fileSizeBytes = :fileSizeBytes AND fileSizeBytes > 0 ORDER BY lastPlayedAt DESC")
+    suspend fun getHistoryByFileNameAndSize(
+        mediaType: String,
+        fileName: String,
+        fileSizeBytes: Long,
+    ): List<PlaybackHistoryEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertHistory(entry: PlaybackHistoryEntity)

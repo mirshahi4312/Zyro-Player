@@ -33,10 +33,10 @@ object VideoSeekHelper {
      */
     fun clampSeekTarget(targetMs: Long, durationMs: Long): Long {
         if (durationMs <= 0L) return targetMs.coerceAtLeast(0L)
-        val maxSafeTarget = if (durationMs > 2_000L) {
-            (durationMs - END_GUARD_MS).coerceAtLeast(0L)
-        } else {
-            durationMs
+        val maxSafeTarget = when {
+            durationMs > 2_000L -> (durationMs - END_GUARD_MS).coerceAtLeast(0L)
+            durationMs > 500L -> (durationMs - 100L).coerceAtLeast(0L)
+            else -> durationMs
         }
         return targetMs.coerceIn(0L, maxSafeTarget)
     }

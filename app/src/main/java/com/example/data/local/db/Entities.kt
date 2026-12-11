@@ -60,6 +60,11 @@ data class PlaybackHistoryEntity(
     val albumArtUri: String? = null,
     val lastPlayedAt: Long = System.currentTimeMillis(),
     val playCount: Int = 1,
+    val fileName: String = "",
+    val fileSizeBytes: Long = -1L,
+    val dateModifiedSec: Long = -1L,
+    val mediaStoreId: Long = -1L,
+    val explicitlyRestarted: Boolean = false,
 )
 
 @Entity(

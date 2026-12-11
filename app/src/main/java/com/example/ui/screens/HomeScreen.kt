@@ -603,7 +603,7 @@ fun HomeScreen(
                         albumArtUri = entry.albumArtUri,
                         onClick = {
                             if (isVideo) {
-                                viewModel.playSingleVideoUri(entry.mediaUri, entry.title, entry.lastPositionMs)
+                                viewModel.playSingleVideoUri(entry.mediaUri, entry.title)
                                 onPlayVideo()
                             } else {
                                 val track = audioMap[entry.mediaUri]

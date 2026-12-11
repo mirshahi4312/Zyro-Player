@@ -530,6 +530,28 @@ class ZyroViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun loadTechnicalInfoForActiveVideo() {
+        val videoState = videoPlaybackManager.uiState.value
+        val entry = videoState.currentEntry ?: return
+        val diag = videoState.diagnosticReport
+        _isLoadingInfo.value = true
+        viewModelScope.launch {
+            val base = mediaStoreRepository.extractTechnicalInfo(
+                uriString = entry.uri,
+                title = entry.title,
+                fileName = diag?.fileName ?: entry.fileName.ifBlank { entry.title },
+                folder = entry.folderName.ifBlank { "Video" },
+                sizeBytes = diag?.fileSizeBytes?.takeIf { it > 0L } ?: entry.sizeBytes.coerceAtLeast(0L),
+                durationMs = diag?.durationMs?.takeIf { it > 0L } ?: videoState.durationMs.coerceAtLeast(entry.durationMs),
+                mimeType = diag?.sniffedMimeType ?: entry.mimeType.ifBlank { "video/*" },
+            )
+            _selectedMediaInfo.value = base.copy(
+                diagnosticsSummary = diag?.toDisplayRows().orEmpty(),
+            )
+            _isLoadingInfo.value = false
+        }
+    }
+
     fun dismissMediaInfo() {
         _selectedMediaInfo.value = null
     }
@@ -592,6 +614,11 @@ class ZyroViewModel(application: Application) : AndroidViewModel(application) {
                 title = it.title,
                 folderName = it.folderName,
                 durationMs = it.durationMs,
+                fileName = it.fileName,
+                sizeBytes = it.sizeBytes,
+                dateModifiedSec = it.dateModifiedSec,
+                mediaStoreId = it.id,
+                mimeType = it.mimeType,
             )
         }
         videoPlaybackManager.startPlayback(entries, startIndex, explicitPosMs)

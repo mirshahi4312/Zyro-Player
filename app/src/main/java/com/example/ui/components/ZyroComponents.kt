@@ -469,6 +469,33 @@ fun MediaInfoDialog(
                             )
                         }
                     }
+                    if (info.diagnosticsSummary.isNotEmpty()) {
+                        item {
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outline,
+                                modifier = Modifier.padding(vertical = 4.dp),
+                            )
+                            Text(
+                                text = "Container & Seek Diagnostics",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        items(info.diagnosticsSummary) { (label, value) ->
+                            Column {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                )
+                                Text(
+                                    text = value,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                            }
+                        }
+                    }
                 }
             }
         },

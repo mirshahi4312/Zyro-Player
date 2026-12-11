@@ -149,6 +149,7 @@ data class MediaTechnicalInfo(
     val fileSize: Long,
     val durationMs: Long,
     val mimeType: String,
+    val diagnosticsSummary: List<Pair<String, String>> = emptyList(),
 )
 
 data class TrackOption(

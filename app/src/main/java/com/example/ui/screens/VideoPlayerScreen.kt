@@ -10,6 +10,8 @@ import android.os.Build
 import android.provider.Settings
 import android.util.Rational
 import android.util.TypedValue
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -23,7 +25,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -100,6 +101,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -131,13 +133,17 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.example.domain.model.OrientationPreference
 import com.example.domain.model.VideoScreenSizeMode
+import com.example.player.PlaybackEngineKind
 import com.example.player.VideoGestureMath
 import com.example.player.VideoGestureMode
 import com.example.player.VideoSeekHelper
 import com.example.ui.components.SleepTimerDialog
 import com.example.ui.viewmodel.ZyroViewModel
 import com.example.util.Formatters
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private enum class GestureHudType { VOLUME, BRIGHTNESS }
 
@@ -176,11 +182,13 @@ fun VideoPlayerScreen(
 
     var controlsVisible by remember { mutableStateOf(true) }
     var gestureHudText by remember { mutableStateOf<String?>(null) }
+    var gestureHudNonce by remember { mutableIntStateOf(0) }
     var levelHudState by remember { mutableStateOf<GestureHudOverlayState?>(null) }
     var dragSeekPreviewMs by remember { mutableStateOf<Long?>(null) }
     var isScrubbing by remember { mutableStateOf(false) }
     var hasScrubbed by remember { mutableStateOf(false) }
     var scrubPositionMs by remember { mutableFloatStateOf(0f) }
+    var frozenScrubMaxMs by remember { mutableLongStateOf(0L) }
 
     var showSpeedSheet by remember { mutableStateOf(false) }
     var showAudioSheet by remember { mutableStateOf(false) }
@@ -246,7 +254,7 @@ fun VideoPlayerScreen(
     }
 
     // Auto-clear transient text HUD
-    LaunchedEffect(gestureHudText) {
+    LaunchedEffect(gestureHudText, gestureHudNonce) {
         if (gestureHudText != null) {
             delay(1200L)
             gestureHudText = null
@@ -276,157 +284,288 @@ fun VideoPlayerScreen(
         val totalWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
         val totalHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
         val edgeGuardPx = with(LocalDensity.current) { 24.dp.toPx() }
+        val latestTotalWidthPx by rememberUpdatedState(totalWidthPx)
+        val latestTotalHeightPx by rememberUpdatedState(totalHeightPx)
+        val latestEdgeGuardPx by rememberUpdatedState(edgeGuardPx)
 
-        // Real ExoPlayer Surface + SubtitleView
-        AndroidView(
-            factory = { ctx ->
-                PlayerView(ctx).apply {
-                    useController = false
-                    player = exoPlayer
-                    keepScreenOn = true
-                }
-            },
-            update = { playerView ->
-                if (playerView.player !== exoPlayer) {
-                    playerView.player = exoPlayer
-                }
-                playerView.keepScreenOn = uiState.isPlaying
-                playerView.resizeMode = when (uiState.screenSizeMode) {
-                    VideoScreenSizeMode.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-                    VideoScreenSizeMode.FILL -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-                    VideoScreenSizeMode.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                }
-                playerView.subtitleView?.apply {
-                    setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, uiState.subtitleFontSizeSp)
-                    setBottomPaddingFraction(uiState.subtitleBottomPaddingFraction)
-                }
-            },
-            modifier = Modifier.fillMaxSize(),
-        )
+        // Real ExoPlayer Surface + SubtitleView (or Android MediaPlayer fallback SurfaceView)
+        if (uiState.activeEngine == PlaybackEngineKind.ANDROID_MEDIA_PLAYER_FALLBACK) {
+            AndroidView(
+                factory = { ctx ->
+                    SurfaceView(ctx).apply {
+                        keepScreenOn = true
+                        holder.addCallback(object : SurfaceHolder.Callback {
+                            override fun surfaceCreated(h: SurfaceHolder) {
+                                videoManager.attachFallbackSurfaceHolder(h)
+                            }
 
-        // Gesture capture layer (Tap, Double Tap Left/Right, Long Press 2x, Horizontal Drag Seek, Left Brightness, Right Volume)
+                            override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {
+                                videoManager.attachFallbackSurfaceHolder(h)
+                            }
+
+                            override fun surfaceDestroyed(h: SurfaceHolder) {
+                                videoManager.attachFallbackSurfaceHolder(null)
+                            }
+                        })
+                    }
+                },
+                update = { sv ->
+                    sv.keepScreenOn = uiState.isPlaying
+                },
+                onRelease = {
+                    videoManager.attachFallbackSurfaceHolder(null)
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("video_fallback_surface"),
+            )
+        } else {
+            AndroidView(
+                factory = { ctx ->
+                    PlayerView(ctx).apply {
+                        useController = false
+                        player = exoPlayer
+                        keepScreenOn = true
+                    }
+                },
+                update = { playerView ->
+                    if (playerView.player !== exoPlayer) {
+                        playerView.player = exoPlayer
+                    }
+                    playerView.keepScreenOn = uiState.isPlaying
+                    playerView.resizeMode = when (uiState.screenSizeMode) {
+                        VideoScreenSizeMode.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        VideoScreenSizeMode.FILL -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                        VideoScreenSizeMode.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                    }
+                    playerView.subtitleView?.apply {
+                        setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, uiState.subtitleFontSizeSp)
+                        setBottomPaddingFraction(uiState.subtitleBottomPaddingFraction)
+                    }
+                },
+                onRelease = { playerView ->
+                    playerView.player = null
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        // Unified gesture capture layer (Tap, Double Tap Left/Right, Long Press 2x, Horizontal Drag Seek, Left Brightness, Right Volume)
         if (!isInPipMode) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .testTag("video_gesture_overlay")
                     .pointerInput(Unit) {
-                        detectTapGestures(
-                            onPress = {
-                                tryAwaitRelease()
-                                videoManager.endTemporary2xSpeed()
-                            },
-                            onTap = {
-                                controlsVisible = !controlsVisible
-                            },
-                            onDoubleTap = { offset ->
-                                if (!latestGesturesEnabled) return@detectTapGestures
-                                val seekMs = latestDoubleTapSeekSec * 1000L
-                                if (offset.x < totalWidthPx / 2f) {
-                                    videoManager.seekBy(-seekMs)
-                                    gestureHudText = "-${latestDoubleTapSeekSec}s"
+                        coroutineScope {
+                            var pendingSingleTapJob: Job? = null
+                            var lastTapUpTimeMs = 0L
+                            var lastTapWasLeft = false
+                            var doubleTapBurstCount = 0
+
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = true)
+                                val w = latestTotalWidthPx
+                                val h = latestTotalHeightPx
+                                val edge = latestEdgeGuardPx
+                                if (down.position.y < edge || down.position.y > h - edge) {
+                                    return@awaitEachGesture
+                                }
+
+                                val startX = down.position.x
+                                val isLeftZone = startX < w / 2f
+                                val nowDownMs = down.uptimeMillis
+                                val isContinuingTapBurst = latestGesturesEnabled &&
+                                    lastTapUpTimeMs > 0L &&
+                                    (nowDownMs - lastTapUpTimeMs) <= viewConfiguration.doubleTapTimeoutMillis &&
+                                    lastTapWasLeft == isLeftZone
+
+                                if (isContinuingTapBurst) {
+                                    pendingSingleTapJob?.cancel()
+                                    pendingSingleTapJob = null
+                                }
+
+                                var totalDx = 0f
+                                var totalDy = 0f
+                                var mode = VideoGestureMode.NONE
+                                var isLongPressActive = false
+                                var multiTouchCancelled = false
+                                var wasConsumedExternally = false
+                                var upTimeMs = nowDownMs
+                                val touchSlop = viewConfiguration.touchSlop
+                                val gestureSpanPx = (h * 0.65f).coerceAtLeast(120f)
+
+                                val longPressJob: Job? = if (latestGesturesEnabled && latestLongPress2xEnabled && !isContinuingTapBurst) {
+                                    launch {
+                                        delay(viewConfiguration.longPressTimeoutMillis)
+                                        if (mode == VideoGestureMode.NONE) {
+                                            isLongPressActive = true
+                                            pendingSingleTapJob?.cancel()
+                                            pendingSingleTapJob = null
+                                            lastTapUpTimeMs = 0L
+                                            doubleTapBurstCount = 0
+                                            videoManager.beginTemporary2xSpeed()
+                                        }
+                                    }
                                 } else {
-                                    videoManager.seekBy(seekMs)
-                                    gestureHudText = "+${latestDoubleTapSeekSec}s"
-                                }
-                            },
-                            onLongPress = {
-                                if (latestGesturesEnabled && latestLongPress2xEnabled) {
-                                    videoManager.beginTemporary2xSpeed()
-                                }
-                            },
-                        )
-                    }
-                    .pointerInput(totalWidthPx, totalHeightPx, edgeGuardPx) {
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
-                            if (!latestGesturesEnabled) return@awaitEachGesture
-                            // Ignore gestures initiated in system edge swipe strips
-                            if (down.position.y < edgeGuardPx || down.position.y > totalHeightPx - edgeGuardPx) {
-                                return@awaitEachGesture
-                            }
-
-                            val startX = down.position.x
-                            val startY = down.position.y
-                            var totalDx = 0f
-                            var totalDy = 0f
-                            var mode = VideoGestureMode.NONE
-                            val touchSlop = viewConfiguration.touchSlop
-                            val gestureSpanPx = (totalHeightPx * 0.65f).coerceAtLeast(120f)
-
-                            // Horizontal seek state
-                            var startSeekPosMs = 0L
-                            var effectiveDurationMs = 0L
-
-                            // Right volume state
-                            val minVol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                                audioManager.getStreamMinVolume(AudioManager.STREAM_MUSIC)
-                            } else 0
-                            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(minVol + 1)
-                            var volAccum = 0f
-                            var lastAppliedVol = -1
-
-                            // Left brightness state
-                            var brightnessFrac = 0.5f
-
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                if (event.changes.size > 1) {
-                                    // Cancel active single-finger gesture safely if multi-touch begins
-                                    break
-                                }
-                                val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull() ?: break
-                                if (!change.pressed) {
-                                    break
-                                }
-                                if (change.isConsumed) {
-                                    break
+                                    null
                                 }
 
-                                val delta = change.positionChange()
-                                totalDx += delta.x
-                                totalDy += delta.y
+                                // Horizontal seek state
+                                var startSeekPosMs = 0L
+                                var effectiveDurationMs = 0L
 
-                                if (mode == VideoGestureMode.NONE) {
-                                    val candidate = VideoGestureMath.classifyDragMode(
-                                        startX = startX,
-                                        totalWidthPx = totalWidthPx,
-                                        dx = totalDx,
-                                        dy = totalDy,
-                                        touchSlopPx = touchSlop,
-                                    )
-                                    if (candidate != VideoGestureMode.NONE) {
-                                        mode = candidate
-                                        videoManager.endTemporary2xSpeed()
+                                // Right volume state
+                                val minVol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                    audioManager.getStreamMinVolume(AudioManager.STREAM_MUSIC)
+                                } else 0
+                                val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(minVol + 1)
+                                var volAccum = 0f
+                                var lastAppliedVol = -1
+
+                                // Left brightness state
+                                var brightnessFrac = 0.5f
+
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    if (event.changes.size > 1) {
+                                        multiTouchCancelled = true
+                                        break
+                                    }
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull() ?: break
+                                    upTimeMs = change.uptimeMillis
+                                    if (!change.pressed) {
+                                        break
+                                    }
+                                    if (change.isConsumed) {
+                                        wasConsumedExternally = true
+                                        break
+                                    }
+
+                                    if (!latestGesturesEnabled || isLongPressActive) {
+                                        continue
+                                    }
+
+                                    val delta = change.positionChange()
+                                    totalDx += delta.x
+                                    totalDy += delta.y
+
+                                    if (mode == VideoGestureMode.NONE) {
+                                        val effectiveSlop = if (isContinuingTapBurst) touchSlop * 1.5f else touchSlop
+                                        val candidate = VideoGestureMath.classifyDragMode(
+                                            startX = startX,
+                                            totalWidthPx = w,
+                                            dx = totalDx,
+                                            dy = totalDy,
+                                            touchSlopPx = effectiveSlop,
+                                        )
+                                        if (candidate != VideoGestureMode.NONE) {
+                                            mode = candidate
+                                            longPressJob?.cancel()
+                                            pendingSingleTapJob?.cancel()
+                                            pendingSingleTapJob = null
+                                            lastTapUpTimeMs = 0L
+                                            doubleTapBurstCount = 0
+                                            videoManager.endTemporary2xSpeed()
+
+                                            when (mode) {
+                                                VideoGestureMode.HORIZONTAL_SEEK -> {
+                                                    if (!latestUiState.isSeekable) {
+                                                        effectiveDurationMs = 0L
+                                                        dragSeekPreviewMs = null
+                                                        gestureHudText = latestUiState.seekUnsupportedReason
+                                                            ?: "Seek unavailable for this media container."
+                                                        gestureHudNonce++
+                                                    } else {
+                                                        val engineDur = if (latestUiState.activeEngine == PlaybackEngineKind.ANDROID_MEDIA_PLAYER_FALLBACK) {
+                                                            latestUiState.durationMs
+                                                        } else {
+                                                            exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+                                                        }
+                                                        effectiveDurationMs = VideoSeekHelper.resolveDurationMs(engineDur, latestUiState.durationMs)
+                                                        startSeekPosMs = if (latestUiState.activeEngine == PlaybackEngineKind.ANDROID_MEDIA_PLAYER_FALLBACK) {
+                                                            latestUiState.positionMs.coerceAtLeast(0L)
+                                                        } else {
+                                                            exoPlayer.currentPosition.coerceAtLeast(0L)
+                                                        }
+                                                        if (effectiveDurationMs > 0L) {
+                                                            val deltaMs = ((totalDx / w) * 90_000f).toLong()
+                                                            dragSeekPreviewMs = VideoSeekHelper.clampSeekTarget(startSeekPosMs + deltaMs, effectiveDurationMs)
+                                                        }
+                                                    }
+                                                }
+                                                VideoGestureMode.RIGHT_VOLUME -> {
+                                                    val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                                                    lastAppliedVol = curVol
+                                                    volAccum = curVol.toFloat()
+                                                    val pct = VideoGestureMath.volumePercentage(curVol, minVol, maxVol)
+                                                    levelHudState = GestureHudOverlayState(
+                                                        type = GestureHudType.VOLUME,
+                                                        percentage = pct,
+                                                        fraction = pct / 100f,
+                                                        isDragging = true,
+                                                    )
+                                                }
+                                                VideoGestureMode.LEFT_BRIGHTNESS -> {
+                                                    val curWin = activity?.window?.attributes?.screenBrightness
+                                                        ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                                                    val sysBrightness = runCatching {
+                                                        Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS)
+                                                    }.getOrNull()
+                                                    brightnessFrac = VideoGestureMath.initialBrightnessFraction(curWin, sysBrightness)
+                                                    val res = VideoGestureMath.applyBrightnessDragDelta(brightnessFrac, delta.y, gestureSpanPx)
+                                                    brightnessFrac = res.fraction
+                                                    activity?.window?.let { win ->
+                                                        val lp = win.attributes
+                                                        lp.screenBrightness = res.windowBrightness
+                                                        win.attributes = lp
+                                                    }
+                                                    levelHudState = GestureHudOverlayState(
+                                                        type = GestureHudType.BRIGHTNESS,
+                                                        percentage = res.percentage,
+                                                        fraction = res.fraction,
+                                                        isDragging = true,
+                                                    )
+                                                }
+                                                VideoGestureMode.NONE -> Unit
+                                            }
+                                            change.consume()
+                                        }
+                                    } else {
+                                        change.consume()
                                         when (mode) {
                                             VideoGestureMode.HORIZONTAL_SEEK -> {
-                                                val exoDur = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
-                                                effectiveDurationMs = VideoSeekHelper.resolveDurationMs(exoDur, latestUiState.durationMs)
-                                                startSeekPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
                                                 if (effectiveDurationMs > 0L) {
-                                                    val deltaMs = ((totalDx / totalWidthPx) * 90_000f).toLong()
+                                                    val deltaMs = ((totalDx / w) * 90_000f).toLong()
                                                     dragSeekPreviewMs = VideoSeekHelper.clampSeekTarget(startSeekPosMs + deltaMs, effectiveDurationMs)
                                                 }
                                             }
                                             VideoGestureMode.RIGHT_VOLUME -> {
-                                                val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                                                lastAppliedVol = curVol
-                                                volAccum = curVol.toFloat()
-                                                val pct = VideoGestureMath.volumePercentage(curVol, minVol, maxVol)
+                                                val res = VideoGestureMath.applyVolumeDragDelta(
+                                                    currentAccumulator = volAccum,
+                                                    deltaY = delta.y,
+                                                    gestureSpanPx = gestureSpanPx,
+                                                    minVolume = minVol,
+                                                    maxVolume = maxVol,
+                                                )
+                                                volAccum = res.accumulator
+                                                if (res.streamStep != lastAppliedVol) {
+                                                    lastAppliedVol = res.streamStep
+                                                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, res.streamStep, 0)
+                                                }
                                                 levelHudState = GestureHudOverlayState(
                                                     type = GestureHudType.VOLUME,
-                                                    percentage = pct,
-                                                    fraction = pct / 100f,
+                                                    percentage = res.percentage,
+                                                    fraction = res.percentage / 100f,
                                                     isDragging = true,
                                                 )
                                             }
                                             VideoGestureMode.LEFT_BRIGHTNESS -> {
-                                                val curWin = activity?.window?.attributes?.screenBrightness
-                                                    ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
-                                                val sysBrightness = runCatching {
-                                                    Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS)
-                                                }.getOrNull()
-                                                brightnessFrac = VideoGestureMath.initialBrightnessFraction(curWin, sysBrightness)
-                                                val res = VideoGestureMath.applyBrightnessDragDelta(brightnessFrac, delta.y, gestureSpanPx)
+                                                val res = VideoGestureMath.applyBrightnessDragDelta(
+                                                    currentFraction = brightnessFrac,
+                                                    deltaY = delta.y,
+                                                    gestureSpanPx = gestureSpanPx,
+                                                )
                                                 brightnessFrac = res.fraction
                                                 activity?.window?.let { win ->
                                                     val lp = win.attributes
@@ -442,74 +581,72 @@ fun VideoPlayerScreen(
                                             }
                                             VideoGestureMode.NONE -> Unit
                                         }
-                                        change.consume()
-                                    }
-                                } else {
-                                    change.consume()
-                                    when (mode) {
-                                        VideoGestureMode.HORIZONTAL_SEEK -> {
-                                            if (effectiveDurationMs > 0L) {
-                                                val deltaMs = ((totalDx / totalWidthPx) * 90_000f).toLong()
-                                                dragSeekPreviewMs = VideoSeekHelper.clampSeekTarget(startSeekPosMs + deltaMs, effectiveDurationMs)
-                                            }
-                                        }
-                                        VideoGestureMode.RIGHT_VOLUME -> {
-                                            val res = VideoGestureMath.applyVolumeDragDelta(
-                                                currentAccumulator = volAccum,
-                                                deltaY = delta.y,
-                                                gestureSpanPx = gestureSpanPx,
-                                                minVolume = minVol,
-                                                maxVolume = maxVol,
-                                            )
-                                            volAccum = res.accumulator
-                                            if (res.streamStep != lastAppliedVol) {
-                                                lastAppliedVol = res.streamStep
-                                                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, res.streamStep, 0)
-                                            }
-                                            levelHudState = GestureHudOverlayState(
-                                                type = GestureHudType.VOLUME,
-                                                percentage = res.percentage,
-                                                fraction = res.percentage / 100f,
-                                                isDragging = true,
-                                            )
-                                        }
-                                        VideoGestureMode.LEFT_BRIGHTNESS -> {
-                                            val res = VideoGestureMath.applyBrightnessDragDelta(
-                                                currentFraction = brightnessFrac,
-                                                deltaY = delta.y,
-                                                gestureSpanPx = gestureSpanPx,
-                                            )
-                                            brightnessFrac = res.fraction
-                                            activity?.window?.let { win ->
-                                                val lp = win.attributes
-                                                lp.screenBrightness = res.windowBrightness
-                                                win.attributes = lp
-                                            }
-                                            levelHudState = GestureHudOverlayState(
-                                                type = GestureHudType.BRIGHTNESS,
-                                                percentage = res.percentage,
-                                                fraction = res.fraction,
-                                                isDragging = true,
-                                            )
-                                        }
-                                        VideoGestureMode.NONE -> Unit
                                     }
                                 }
-                            }
 
-                            // Finish gesture cleanly
-                            when (mode) {
-                                VideoGestureMode.HORIZONTAL_SEEK -> {
-                                    dragSeekPreviewMs?.let { target ->
-                                        videoManager.seekTo(target)
+                                longPressJob?.cancel()
+
+                                when {
+                                    isLongPressActive -> {
+                                        videoManager.endTemporary2xSpeed()
+                                        lastTapUpTimeMs = 0L
+                                        doubleTapBurstCount = 0
                                     }
-                                    dragSeekPreviewMs = null
+                                    mode == VideoGestureMode.HORIZONTAL_SEEK -> {
+                                        dragSeekPreviewMs?.let { target ->
+                                            videoManager.seekTo(target)
+                                        }
+                                        dragSeekPreviewMs = null
+                                        lastTapUpTimeMs = 0L
+                                        doubleTapBurstCount = 0
+                                    }
+                                    mode == VideoGestureMode.RIGHT_VOLUME || mode == VideoGestureMode.LEFT_BRIGHTNESS -> {
+                                        levelHudState = levelHudState?.copy(isDragging = false)
+                                        lastTapUpTimeMs = 0L
+                                        doubleTapBurstCount = 0
+                                    }
+                                    !multiTouchCancelled && !wasConsumedExternally -> {
+                                        if (!latestGesturesEnabled) {
+                                            controlsVisible = !controlsVisible
+                                            lastTapUpTimeMs = 0L
+                                            doubleTapBurstCount = 0
+                                        } else if (isContinuingTapBurst) {
+                                            doubleTapBurstCount++
+                                            lastTapUpTimeMs = upTimeMs
+                                            if (!latestUiState.isSeekable) {
+                                                gestureHudText = latestUiState.seekUnsupportedReason
+                                                    ?: "Seek unavailable for this media container."
+                                            } else {
+                                                val stepSec = latestDoubleTapSeekSec.coerceAtLeast(1)
+                                                val stepMs = stepSec * 1000L
+                                                val totalHudSec = stepSec * doubleTapBurstCount
+                                                if (isLeftZone) {
+                                                    videoManager.seekBy(-stepMs)
+                                                    gestureHudText = "-$totalHudSec seconds"
+                                                } else {
+                                                    videoManager.seekBy(stepMs)
+                                                    gestureHudText = "+$totalHudSec seconds"
+                                                }
+                                            }
+                                            gestureHudNonce++
+                                        } else {
+                                            lastTapUpTimeMs = upTimeMs
+                                            lastTapWasLeft = isLeftZone
+                                            doubleTapBurstCount = 0
+                                            pendingSingleTapJob?.cancel()
+                                            pendingSingleTapJob = launch {
+                                                delay(viewConfiguration.doubleTapTimeoutMillis)
+                                                controlsVisible = !controlsVisible
+                                                lastTapUpTimeMs = 0L
+                                                doubleTapBurstCount = 0
+                                            }
+                                        }
+                                    }
+                                    else -> {
+                                        lastTapUpTimeMs = 0L
+                                        doubleTapBurstCount = 0
+                                    }
                                 }
-                                VideoGestureMode.RIGHT_VOLUME,
-                                VideoGestureMode.LEFT_BRIGHTNESS -> {
-                                    levelHudState = levelHudState?.copy(isDragging = false)
-                                }
-                                VideoGestureMode.NONE -> Unit
                             }
                         }
                     },
@@ -595,14 +732,15 @@ fun VideoPlayerScreen(
                 shape = RoundedCornerShape(20.dp),
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 56.dp),
+                    .padding(top = 56.dp)
+                    .testTag("video_gesture_feedback"),
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    if (uiState.isTemp2xActive) {
+                    if (uiState.isTemp2xActive || gestureHudText?.startsWith("+") == true) {
                         Icon(Icons.Rounded.FastForward, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
                     } else if (gestureHudText?.startsWith("-") == true) {
                         Icon(Icons.Rounded.FastRewind, null, tint = MaterialTheme.colorScheme.secondary, modifier = Modifier.size(18.dp))
@@ -793,9 +931,7 @@ fun VideoPlayerScreen(
                                 leadingIcon = { Icon(Icons.Rounded.Info, null) },
                                 onClick = {
                                     showMoreMenu = false
-                                    uiState.currentEntry?.let { entry ->
-                                        viewModel.loadTechnicalInfoForUri(entry.uri, entry.title, 0L, "video/*")
-                                    }
+                                    viewModel.loadTechnicalInfoForActiveVideo()
                                 },
                             )
                         }
@@ -854,13 +990,36 @@ fun VideoPlayerScreen(
                         .align(Alignment.BottomCenter)
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                 ) {
-                    val exoDur = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
-                    val actualDurationMs = VideoSeekHelper.resolveDurationMs(exoDur, uiState.durationMs)
+                    val engineDur = if (uiState.activeEngine == PlaybackEngineKind.ANDROID_MEDIA_PLAYER_FALLBACK) {
+                        uiState.durationMs
+                    } else {
+                        exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+                    }
+                    val resolvedDurationMs = VideoSeekHelper.resolveDurationMs(engineDur, uiState.durationMs)
+                    val actualDurationMs = if (isScrubbing && frozenScrubMaxMs > 0L) {
+                        frozenScrubMaxMs
+                    } else {
+                        resolvedDurationMs
+                    }
                     val sliderRangeMax = actualDurationMs.coerceAtLeast(1L)
+                    val latestActualDurationMs by rememberUpdatedState(actualDurationMs)
                     val displayPosMs = if (isScrubbing && hasScrubbed) {
                         scrubPositionMs.toLong()
                     } else {
                         uiState.positionMs
+                    }
+
+                    if (!uiState.isSeekable) {
+                        Text(
+                            text = uiState.seekUnsupportedReason ?: "Seeking is not available in this container.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                                .testTag("video_seek_unavailable_banner"),
+                        )
                     }
 
                     Row(
@@ -872,21 +1031,27 @@ fun VideoPlayerScreen(
                             text = Formatters.formatDuration(displayPosMs),
                             style = MaterialTheme.typography.labelSmall,
                             color = Color.White,
+                            modifier = Modifier.testTag("video_position_text"),
                         )
                         Slider(
                             value = displayPosMs.toFloat().coerceIn(0f, sliderRangeMax.toFloat()),
-                            enabled = actualDurationMs > 0L,
-                            onValueChange = {
+                            enabled = actualDurationMs > 0L && uiState.isSeekable,
+                            onValueChange = { newPos ->
+                                if (!isScrubbing) {
+                                    frozenScrubMaxMs = resolvedDurationMs
+                                }
                                 isScrubbing = true
                                 hasScrubbed = true
-                                scrubPositionMs = it
+                                scrubPositionMs = newPos
                             },
                             onValueChangeFinished = {
-                                if (hasScrubbed && actualDurationMs > 0L) {
+                                val dur = latestActualDurationMs
+                                if (hasScrubbed && dur > 0L && uiState.isSeekable) {
                                     videoManager.seekTo(scrubPositionMs.toLong())
                                 }
                                 isScrubbing = false
                                 hasScrubbed = false
+                                frozenScrubMaxMs = 0L
                             },
                             valueRange = 0f..sliderRangeMax.toFloat(),
                             colors = SliderDefaults.colors(
@@ -902,6 +1067,7 @@ fun VideoPlayerScreen(
                             text = Formatters.formatDuration(actualDurationMs),
                             style = MaterialTheme.typography.labelSmall,
                             color = Color(0xFFA8B0C3),
+                            modifier = Modifier.testTag("video_duration_text"),
                         )
                     }
 

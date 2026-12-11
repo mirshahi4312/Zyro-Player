@@ -86,6 +86,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        viewModel.videoPlaybackManager.onAppBackgrounded()
         viewModel.mediaScanner.stopObserving()
         viewModel.playbackStateManager.disconnect()
     }

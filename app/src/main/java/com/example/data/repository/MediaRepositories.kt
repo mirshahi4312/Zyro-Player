@@ -88,6 +88,28 @@ class PlaybackHistoryRepository(
 
     suspend fun getHistory(mediaUri: String): PlaybackHistoryEntity? = historyDao.getHistoryForUri(mediaUri)
 
+    suspend fun getBestMatchingHistory(
+        mediaUri: String,
+        mediaType: MediaType,
+        fileName: String,
+        fileSizeBytes: Long,
+        dateModifiedSec: Long,
+    ): PlaybackHistoryEntity? {
+        historyDao.getHistoryForUri(mediaUri)?.let { return it }
+        if (fileName.isNotBlank() && fileSizeBytes > 0L) {
+            val candidates = historyDao.getHistoryByFileNameAndSize(mediaType.name, fileName, fileSizeBytes)
+            if (candidates.isNotEmpty()) {
+                val exactModified = if (dateModifiedSec > 0L) {
+                    candidates.firstOrNull { it.dateModifiedSec == dateModifiedSec }
+                } else null
+                return exactModified ?: candidates.firstOrNull {
+                    it.dateModifiedSec <= 0L || dateModifiedSec <= 0L
+                }
+            }
+        }
+        return null
+    }
+
     suspend fun recordPlayback(
         mediaUri: String,
         mediaType: MediaType,
@@ -96,30 +118,102 @@ class PlaybackHistoryRepository(
         positionMs: Long,
         durationMs: Long,
         albumArtUri: String? = null,
+        fileName: String = "",
+        fileSizeBytes: Long = -1L,
+        dateModifiedSec: Long = -1L,
+        mediaStoreId: Long = -1L,
+        preserveExistingPositionIfZero: Boolean = false,
+        explicitlyRestarted: Boolean = false,
     ) {
         val existing = historyDao.getHistoryForUri(mediaUri)
+        val coercedPos = positionMs.coerceAtLeast(0L)
+        val finalPos = when {
+            preserveExistingPositionIfZero && coercedPos == 0L && (existing?.lastPositionMs ?: 0L) > 0L ->
+                existing!!.lastPositionMs
+            else -> coercedPos
+        }
+        val finalRestarted = if (finalPos > 3_000L) false else explicitlyRestarted
         historyDao.upsertHistory(
             PlaybackHistoryEntity(
                 mediaUri = mediaUri,
                 mediaType = mediaType.name,
                 title = title,
                 subtitle = subtitle,
-                lastPositionMs = positionMs.coerceAtLeast(0L),
-                durationMs = durationMs.coerceAtLeast(0L),
+                lastPositionMs = finalPos,
+                durationMs = if (durationMs > 0L) durationMs else (existing?.durationMs ?: 0L),
                 albumArtUri = albumArtUri ?: existing?.albumArtUri,
                 lastPlayedAt = System.currentTimeMillis(),
                 playCount = (existing?.playCount ?: 0) + 1,
+                fileName = fileName.ifBlank { existing?.fileName ?: "" },
+                fileSizeBytes = if (fileSizeBytes > 0L) fileSizeBytes else (existing?.fileSizeBytes ?: -1L),
+                dateModifiedSec = if (dateModifiedSec > 0L) dateModifiedSec else (existing?.dateModifiedSec ?: -1L),
+                mediaStoreId = if (mediaStoreId > 0L) mediaStoreId else (existing?.mediaStoreId ?: -1L),
+                explicitlyRestarted = finalRestarted,
             ),
         )
     }
 
-    suspend fun updatePosition(mediaUri: String, positionMs: Long, durationMs: Long) {
+    suspend fun markExplicitlyRestarted(
+        mediaUri: String,
+        title: String,
+        subtitle: String,
+        durationMs: Long,
+        fileName: String = "",
+        fileSizeBytes: Long = -1L,
+        dateModifiedSec: Long = -1L,
+        mediaStoreId: Long = -1L,
+    ) {
+        val existing = historyDao.getHistoryForUri(mediaUri)
+        historyDao.upsertHistory(
+            PlaybackHistoryEntity(
+                mediaUri = mediaUri,
+                mediaType = MediaType.VIDEO.name,
+                title = title,
+                subtitle = subtitle,
+                lastPositionMs = 0L,
+                durationMs = if (durationMs > 0L) durationMs else (existing?.durationMs ?: 0L),
+                albumArtUri = existing?.albumArtUri,
+                lastPlayedAt = System.currentTimeMillis(),
+                playCount = existing?.playCount ?: 1,
+                fileName = fileName.ifBlank { existing?.fileName ?: "" },
+                fileSizeBytes = if (fileSizeBytes > 0L) fileSizeBytes else (existing?.fileSizeBytes ?: -1L),
+                dateModifiedSec = if (dateModifiedSec > 0L) dateModifiedSec else (existing?.dateModifiedSec ?: -1L),
+                mediaStoreId = if (mediaStoreId > 0L) mediaStoreId else (existing?.mediaStoreId ?: -1L),
+                explicitlyRestarted = true,
+            ),
+        )
+    }
+
+    suspend fun updatePosition(
+        mediaUri: String,
+        positionMs: Long,
+        durationMs: Long,
+        allowResetToZero: Boolean = false,
+        fileName: String = "",
+        fileSizeBytes: Long = -1L,
+        dateModifiedSec: Long = -1L,
+        mediaStoreId: Long = -1L,
+    ) {
         val existing = historyDao.getHistoryForUri(mediaUri) ?: return
+        val coercedPos = positionMs.coerceAtLeast(0L)
+        if (!allowResetToZero && coercedPos == 0L && existing.lastPositionMs > 0L) {
+            // Never overwrite a valid non-zero saved position with 0L unless explicitly resetting/completing
+            if (durationMs > 0L && durationMs != existing.durationMs) {
+                historyDao.upsertHistory(existing.copy(durationMs = durationMs))
+            }
+            return
+        }
+        val clearedRestart = if (coercedPos > 3_000L) false else (existing.explicitlyRestarted && !allowResetToZero)
         historyDao.upsertHistory(
             existing.copy(
-                lastPositionMs = positionMs.coerceAtLeast(0L),
+                lastPositionMs = coercedPos,
                 durationMs = if (durationMs > 0L) durationMs else existing.durationMs,
                 lastPlayedAt = System.currentTimeMillis(),
+                fileName = fileName.ifBlank { existing.fileName },
+                fileSizeBytes = if (fileSizeBytes > 0L) fileSizeBytes else existing.fileSizeBytes,
+                dateModifiedSec = if (dateModifiedSec > 0L) dateModifiedSec else existing.dateModifiedSec,
+                mediaStoreId = if (mediaStoreId > 0L) mediaStoreId else existing.mediaStoreId,
+                explicitlyRestarted = clearedRestart,
             ),
         )
     }

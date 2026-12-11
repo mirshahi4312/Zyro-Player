@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.SystemClock
+import android.view.SurfaceHolder
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -19,7 +20,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.exoplayer.source.MediaSource
 import com.example.data.local.db.ExternalSubtitleDao
 import com.example.data.local.db.ExternalSubtitleEntity
 import com.example.data.local.db.VideoBookmarkEntity
@@ -53,6 +54,11 @@ data class VideoQueueEntry(
     val title: String,
     val folderName: String = "",
     val durationMs: Long = 0L,
+    val fileName: String = "",
+    val sizeBytes: Long = -1L,
+    val dateModifiedSec: Long = -1L,
+    val mediaStoreId: Long = -1L,
+    val mimeType: String = "",
 )
 
 data class VideoPlayerUiState(
@@ -64,6 +70,10 @@ data class VideoPlayerUiState(
     val hasRenderedFirstFrame: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
+    val isSeekable: Boolean = true,
+    val seekUnsupportedReason: String? = null,
+    val activeEngine: PlaybackEngineKind = PlaybackEngineKind.MEDIA3_EXOPLAYER,
+    val diagnosticReport: VideoDiagnosticReport? = null,
     val permanentSpeed: Float = 1.0f,
     val isTemp2xActive: Boolean = false,
     val screenSizeMode: VideoScreenSizeMode = VideoScreenSizeMode.FIT,
@@ -100,14 +110,28 @@ class VideoPlaybackManager(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var player: ExoPlayer? = null
+    private var fallbackController: FallbackMediaPlayerController? = null
+    private var fallbackSurfaceHolder: SurfaceHolder? = null
+
     private var positionTickerJob: Job? = null
     private var sleepTimerJob: Job? = null
+    private var startJob: Job? = null
     private var sleepElapsedDeadlineMs: Long = 0L
     private var lastSleepDurationMs: Long = 0L
     private var pendingSeekTargetMs: Long? = null
     private var pendingSeekSetAtElapsedMs: Long = 0L
     private var currentQueue: List<VideoQueueEntry> = emptyList()
     private var currentExternalSub: ExternalSubtitleEntity? = null
+
+    private var playbackGeneration: Long = 0L
+    private var currentInspection: MediaInspectionBundle? = null
+    private var latestObservation: ExtractorObservation? = null
+    private var currentResumeDecision: ResumeDecision? = null
+    private var awaitingResumeChoice: Boolean = false
+    private var wasExplicitRestartRequested: Boolean = false
+    private var fallbackAttemptedForCurrentItem: Boolean = false
+    private var fallbackFailureReason: String? = null
+    private var lateSeekAppliedForGeneration: Long = -1L
 
     private val _uiState = MutableStateFlow(VideoPlayerUiState())
     val uiState: StateFlow<VideoPlayerUiState> = _uiState.asStateFlow()
@@ -119,44 +143,94 @@ class VideoPlaybackManager(
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
 
-        val extractorsFactory = DefaultExtractorsFactory()
-            .setConstantBitrateSeekingEnabled(true)
-            .setConstantBitrateSeekingAlwaysEnabled(true)
-        val mediaSourceFactory = DefaultMediaSourceFactory(context, extractorsFactory)
-
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
         val exo = ExoPlayer.Builder(context, renderersFactory)
-            .setMediaSourceFactory(mediaSourceFactory)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
             .build()
 
         exo.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                _uiState.update { it.copy(isPlaying = isPlaying) }
+                if (_uiState.value.activeEngine != PlaybackEngineKind.MEDIA3_EXOPLAYER) return
+                val bufferingWithPlayIntent = exo.playWhenReady && exo.playbackState == Player.STATE_BUFFERING
+                _uiState.update { it.copy(isPlaying = isPlaying || bufferingWithPlayIntent) }
                 if (isPlaying) {
                     startPositionTicker()
-                } else {
+                } else if (!exo.playWhenReady) {
                     persistCurrentPosition()
                 }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (_uiState.value.activeEngine != PlaybackEngineKind.MEDIA3_EXOPLAYER) return
                 val exoDur = exo.duration.takeIf { d -> d != C.TIME_UNSET && d > 0L } ?: 0L
                 val exoPos = exo.currentPosition.coerceAtLeast(0L)
+                val pending = pendingSeekTargetMs
+                val isBuffering = playbackState == Player.STATE_BUFFERING
+                val elapsedSinceSeek = SystemClock.elapsedRealtime() - pendingSeekSetAtElapsedMs
+                val settledOnReady = playbackState == Player.STATE_READY && (
+                    pending == null ||
+                        kotlin.math.abs(exoPos - pending) < 2_000L ||
+                        elapsedSinceSeek > 350L
+                    )
+                if (settledOnReady) {
+                    pendingSeekTargetMs = null
+                }
+                if (playbackState == Player.STATE_ENDED && exo.repeatMode == Player.REPEAT_MODE_OFF) {
+                    exo.playWhenReady = false
+                }
+                val isEffectivelyPlaying = exo.isPlaying || (exo.playWhenReady && isBuffering)
+                val resolvedDur = VideoSeekHelper.resolveDurationMs(exoDur, _uiState.value.durationMs)
+                val exoSeekable = if (playbackState == Player.STATE_READY) {
+                    val sourceRandomAccess = currentInspection?.source?.isRandomAccessSeekable ?: true
+                    exo.isCurrentMediaItemSeekable && (sourceRandomAccess || currentInspection?.source?.isLocalOrContent != true)
+                } else {
+                    _uiState.value.isSeekable
+                }
+
+                // Handle late duration validation if duration wasn't known at startPlayback()
+                if (playbackState == Player.STATE_READY && exoDur > 0L && lateSeekAppliedForGeneration != playbackGeneration) {
+                    lateSeekAppliedForGeneration = playbackGeneration
+                    val pendingPrompt = _uiState.value.pendingResumePositionMs
+                    if (pendingPrompt != null) {
+                        val validated = ResumeIdentityHelper.validateLateDuration(pendingPrompt, exoDur)
+                        if (validated == 0L) {
+                            awaitingResumeChoice = false
+                            _uiState.update { it.copy(pendingResumePositionMs = null) }
+                            exo.play()
+                        } else if (validated != null && validated != pendingPrompt) {
+                            _uiState.update { it.copy(pendingResumePositionMs = validated) }
+                        }
+                    }
+                    persistDurationIfNeeded(exoDur)
+                }
+
                 _uiState.update {
-                    val resolvedDur = VideoSeekHelper.resolveDurationMs(exoDur, it.durationMs)
-                    val shouldUpdatePos = pendingSeekTargetMs == null && playbackState == Player.STATE_READY
                     it.copy(
-                        isBuffering = playbackState == Player.STATE_BUFFERING,
+                        isPlaying = isEffectivelyPlaying,
+                        isBuffering = isBuffering,
                         durationMs = resolvedDur,
-                        positionMs = if (shouldUpdatePos) exoPos else it.positionMs,
+                        positionMs = if (settledOnReady) exoPos else (pending ?: it.positionMs),
+                        isSeekable = exoSeekable,
                     )
                 }
+                refreshDiagnosticReport(
+                    durationMs = resolvedDur,
+                    exoSeekable = if (playbackState == Player.STATE_READY) exo.isCurrentMediaItemSeekable else null,
+                )
+
+                if (playbackState == Player.STATE_READY && !exo.isCurrentMediaItemSeekable) {
+                    maybeProbeFallbackEngine(
+                        startPosMs = exoPos,
+                        playWhenReady = exo.playWhenReady,
+                        reasonPrefix = "Media3 ExoPlayer reported unseekable stream",
+                    )
+                }
+
                 if (playbackState == Player.STATE_ENDED) {
                     pendingSeekTargetMs = null
                     persistCurrentPosition(completed = true)
@@ -168,36 +242,51 @@ class VideoPlaybackManager(
                 newPosition: Player.PositionInfo,
                 reason: Int,
             ) {
-                if (reason == Player.DISCONTINUITY_REASON_SEEK ||
-                    reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
-                ) {
-                    pendingSeekTargetMs = null
-                    val pos = newPosition.positionMs.coerceAtLeast(0L)
-                    _uiState.update { it.copy(positionMs = pos) }
+                if (_uiState.value.activeEngine != PlaybackEngineKind.MEDIA3_EXOPLAYER) return
+                when (reason) {
+                    Player.DISCONTINUITY_REASON_SEEK -> {
+                        val pos = pendingSeekTargetMs ?: newPosition.positionMs.coerceAtLeast(0L)
+                        _uiState.update { it.copy(positionMs = pos) }
+                    }
+                    Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT -> {
+                        val pos = newPosition.positionMs.coerceAtLeast(0L)
+                        if (exo.playbackState == Player.STATE_READY) {
+                            pendingSeekTargetMs = null
+                            _uiState.update { it.copy(positionMs = pos) }
+                            persistCurrentPosition()
+                        }
+                    }
                 }
             }
 
             override fun onRenderedFirstFrame() {
+                if (_uiState.value.activeEngine != PlaybackEngineKind.MEDIA3_EXOPLAYER) return
                 _uiState.update { it.copy(hasRenderedFirstFrame = true) }
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (_uiState.value.activeEngine != PlaybackEngineKind.MEDIA3_EXOPLAYER) return
                 _uiState.update {
                     it.copy(videoWidth = videoSize.width, videoHeight = videoSize.height)
                 }
             }
 
             override fun onTracksChanged(tracks: Tracks) {
+                if (_uiState.value.activeEngine != PlaybackEngineKind.MEDIA3_EXOPLAYER) return
                 parseTracks(tracks, exo)
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                if (_uiState.value.activeEngine != PlaybackEngineKind.MEDIA3_EXOPLAYER) return
                 pendingSeekTargetMs = null
                 val idx = exo.currentMediaItemIndex.takeIf { it in currentQueue.indices } ?: -1
                 val entry = currentQueue.getOrNull(idx)
                 val exoDur = exo.duration.takeIf { d -> d != C.TIME_UNSET && d > 0L } ?: 0L
                 val resolvedDur = VideoSeekHelper.resolveDurationMs(exoDur, entry?.durationMs ?: 0L)
                 val pos = exo.currentPosition.coerceAtLeast(0L)
+                val isPlaylistAdvance = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
+                    reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK
+
                 _uiState.update {
                     it.copy(
                         currentIndex = idx,
@@ -209,7 +298,39 @@ class VideoPlaybackManager(
                         transientNotice = null,
                     )
                 }
-                if (entry != null) {
+                if (entry != null && isPlaylistAdvance) {
+                    // Switching to another video in the queue should inspect its container cleanly
+                    val capturedIdx = idx
+                    val gen = ++playbackGeneration
+                    scope.launch {
+                        val inspected = MediaContainerInspector.inspect(
+                            context = context,
+                            uriString = entry.uri,
+                            hintFileName = entry.fileName.ifBlank { entry.title },
+                            hintMimeType = entry.mimeType,
+                            hintSizeBytes = entry.sizeBytes,
+                            hintModifiedSec = entry.dateModifiedSec,
+                            hintMediaStoreId = entry.mediaStoreId,
+                        )
+                        if (gen != playbackGeneration || _uiState.value.currentIndex != capturedIdx) return@launch
+                        currentInspection = inspected
+                        historyRepository.recordPlayback(
+                            mediaUri = entry.uri,
+                            mediaType = MediaType.VIDEO,
+                            title = entry.title,
+                            subtitle = entry.folderName.ifBlank { "Video" },
+                            positionMs = pos,
+                            durationMs = resolvedDur,
+                            fileName = inspected.source.fileName,
+                            fileSizeBytes = inspected.source.fileSizeBytes,
+                            dateModifiedSec = inspected.source.dateModifiedSec,
+                            mediaStoreId = inspected.source.mediaStoreId,
+                            preserveExistingPositionIfZero = true,
+                        )
+                        refreshDiagnosticReport(resolvedDur, null)
+                    }
+                } else if (entry != null) {
+                    // Initial playlist set: preserve any existing non-zero saved position
                     scope.launch(Dispatchers.IO) {
                         historyRepository.recordPlayback(
                             mediaUri = entry.uri,
@@ -218,6 +339,12 @@ class VideoPlaybackManager(
                             subtitle = entry.folderName.ifBlank { "Video" },
                             positionMs = pos,
                             durationMs = resolvedDur,
+                            fileName = currentInspection?.source?.fileName ?: entry.fileName,
+                            fileSizeBytes = currentInspection?.source?.fileSizeBytes ?: entry.sizeBytes,
+                            dateModifiedSec = currentInspection?.source?.dateModifiedSec ?: entry.dateModifiedSec,
+                            mediaStoreId = currentInspection?.source?.mediaStoreId ?: entry.mediaStoreId,
+                            preserveExistingPositionIfZero = true,
+                            explicitlyRestarted = wasExplicitRestartRequested,
                         )
                     }
                 }
@@ -228,34 +355,33 @@ class VideoPlaybackManager(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                val message = when (error.errorCode) {
-                    PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ->
-                        "File not found. It may have been moved or deleted."
-                    PlaybackException.ERROR_CODE_IO_NO_PERMISSION ->
-                        "Permission denied for this media file."
-                    PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
-                    PlaybackException.ERROR_CODE_DECODING_FAILED ->
-                        "Video or audio decoder failed on this device."
-                    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
-                    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
-                        "Network connection failed or timed out."
-                    PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
-                    PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ->
-                        "Unsupported or corrupted media container."
-                    else -> "Playback error (${error.errorCodeName})."
-                }
-                _uiState.update {
-                    it.copy(
-                        errorMessage = message,
-                        isPlaying = false,
-                        isBuffering = false,
+                if (_uiState.value.activeEngine != PlaybackEngineKind.MEDIA3_EXOPLAYER) return
+                val isContainerParseFailure = error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
+                if (isContainerParseFailure && !fallbackAttemptedForCurrentItem &&
+                    currentInspection?.source?.sourceExists == true
+                ) {
+                    maybeProbeFallbackEngine(
+                        startPosMs = _uiState.value.positionMs,
+                        playWhenReady = exo.playWhenReady,
+                        reasonPrefix = "ExoPlayer container parse failed (${error.errorCodeName})",
+                        onFallbackAlsoFailed = { fallbackMsg ->
+                            publishExoPlayerError(error, extraDetail = fallbackMsg)
+                        },
                     )
+                    return
                 }
+                publishExoPlayerError(error, extraDetail = null)
             }
         })
 
         player = exo
         return exo
+    }
+
+    fun attachFallbackSurfaceHolder(holder: SurfaceHolder?) {
+        fallbackSurfaceHolder = holder
+        fallbackController?.attachSurfaceHolder(holder)
     }
 
     fun startPlayback(
@@ -264,47 +390,107 @@ class VideoPlaybackManager(
         explicitStartPosMs: Long = -1L,
     ) {
         if (entries.isEmpty()) return
-        // Pause background music so video audio and music never overlap
         audioPlaybackStateManager.pauseIfPlaying()
 
         val safeIndex = startIndex.coerceIn(0, entries.lastIndex)
         currentQueue = entries
         val targetEntry = entries[safeIndex]
+        val gen = ++playbackGeneration
+        startJob?.cancel()
+        releaseFallbackController()
 
-        scope.launch {
+        latestObservation = null
+        currentInspection = null
+        currentResumeDecision = null
+        awaitingResumeChoice = false
+        wasExplicitRestartRequested = false
+        fallbackAttemptedForCurrentItem = false
+        fallbackFailureReason = null
+        lateSeekAppliedForGeneration = -1L
+
+        startJob = scope.launch {
             val settings = settingsRepository.settingsFlow.first()
+            val inspected = MediaContainerInspector.inspect(
+                context = context,
+                uriString = targetEntry.uri,
+                hintFileName = targetEntry.fileName.ifBlank { targetEntry.title },
+                hintMimeType = targetEntry.mimeType,
+                hintSizeBytes = targetEntry.sizeBytes,
+                hintModifiedSec = targetEntry.dateModifiedSec,
+                hintMediaStoreId = targetEntry.mediaStoreId,
+            )
+            if (gen != playbackGeneration) return@launch
+            currentInspection = inspected
+
             val savedHistory = withContext(Dispatchers.IO) {
-                historyRepository.getHistory(targetEntry.uri)
+                historyRepository.getBestMatchingHistory(
+                    mediaUri = targetEntry.uri,
+                    mediaType = MediaType.VIDEO,
+                    fileName = inspected.source.fileName,
+                    fileSizeBytes = inspected.source.fileSizeBytes,
+                    dateModifiedSec = inspected.source.dateModifiedSec,
+                )
             }
             val savedExtSub = withContext(Dispatchers.IO) {
                 externalSubtitleDao.getSubtitleForVideo(targetEntry.uri)
             }
+            if (gen != playbackGeneration) return@launch
             currentExternalSub = savedExtSub
 
             val defaultSize = VideoScreenSizeMode.fromId(settings.defaultScreenSize)
             val resumeBehavior = ResumeBehavior.fromId(settings.videoResumeBehavior)
-            val savedPos = savedHistory?.lastPositionMs ?: 0L
-            val knownDur = savedHistory?.durationMs?.takeIf { it > 0L } ?: targetEntry.durationMs
-            val hasResumableProgress = savedPos > 5000L && (knownDur <= 0L || savedPos < knownDur - 5000L)
+            val knownDur = VideoSeekHelper.resolveDurationMs(
+                targetEntry.durationMs,
+                savedHistory?.durationMs ?: 0L,
+            )
 
-            val initialPosition = when {
-                explicitStartPosMs >= 0L -> explicitStartPosMs
-                resumeBehavior == ResumeBehavior.ALWAYS_RESUME && hasResumableProgress -> savedPos
-                else -> 0L
-            }
+            val identitySig = MediaIdentitySignature(
+                uri = targetEntry.uri,
+                fileName = inspected.source.fileName,
+                fileSizeBytes = inspected.source.fileSizeBytes,
+                dateModifiedSec = inspected.source.dateModifiedSec,
+                mediaStoreId = inspected.source.mediaStoreId,
+                durationMs = knownDur,
+            )
+            val decision = ResumeIdentityHelper.evaluateResumeEligibility(
+                history = savedHistory,
+                current = identitySig,
+                behavior = resumeBehavior,
+                explicitStartPosMs = explicitStartPosMs,
+                sourceExists = inspected.source.sourceExists,
+            )
+            currentResumeDecision = decision
 
-            val promptPosition = if (explicitStartPosMs < 0L &&
-                resumeBehavior == ResumeBehavior.ASK &&
-                hasResumableProgress
-            ) {
-                savedPos
-            } else {
-                null
+            var initialPosition = 0L
+            var promptPosition: Long? = null
+            when (decision) {
+                is ResumeDecision.AutoResume -> {
+                    initialPosition = decision.positionMs
+                    awaitingResumeChoice = false
+                    wasExplicitRestartRequested = false
+                }
+                is ResumeDecision.AskUser -> {
+                    initialPosition = 0L
+                    promptPosition = decision.positionMs
+                    awaitingResumeChoice = true
+                    wasExplicitRestartRequested = false
+                }
+                is ResumeDecision.StartFresh -> {
+                    initialPosition = 0L
+                    awaitingResumeChoice = false
+                    wasExplicitRestartRequested = decision.wasExplicitRestart
+                }
             }
 
             val exo = getOrCreatePlayer()
-            val mediaItems = entries.mapIndexed { idx, item ->
-                buildMediaItem(item, if (idx == safeIndex) savedExtSub else null)
+            val mediaSources = entries.mapIndexed { idx, item ->
+                val itemInspection = if (idx == safeIndex) inspected else null
+                buildMediaSource(
+                    entry = item,
+                    sub = if (idx == safeIndex) savedExtSub else null,
+                    inspection = itemInspection,
+                    generation = gen,
+                )
             }
 
             pendingSeekTargetMs = null
@@ -315,6 +501,10 @@ class VideoPlaybackManager(
                     currentIndex = safeIndex,
                     positionMs = initialPosition,
                     durationMs = knownDur.coerceAtLeast(0L),
+                    isSeekable = inspected.source.isRandomAccessSeekable || !inspected.source.isLocalOrContent,
+                    seekUnsupportedReason = inspected.source.accessFailureReason
+                        ?: inspected.probe.containerFailureHint,
+                    activeEngine = PlaybackEngineKind.MEDIA3_EXOPLAYER,
                     permanentSpeed = settings.defaultVideoSpeed,
                     isTemp2xActive = false,
                     screenSizeMode = defaultSize,
@@ -329,9 +519,10 @@ class VideoPlaybackManager(
                     hasRenderedFirstFrame = false,
                 )
             }
+            refreshDiagnosticReport(knownDur, null)
 
             exo.setPlaybackSpeed(settings.defaultVideoSpeed)
-            exo.setMediaItems(mediaItems, safeIndex, initialPosition)
+            exo.setMediaSources(mediaSources, safeIndex, initialPosition)
             exo.prepare()
             exo.playWhenReady = (promptPosition == null)
             if (promptPosition == null) {
@@ -346,6 +537,13 @@ class VideoPlaybackManager(
                     subtitle = targetEntry.folderName.ifBlank { "Video" },
                     positionMs = initialPosition,
                     durationMs = knownDur,
+                    fileName = inspected.source.fileName,
+                    fileSizeBytes = inspected.source.fileSizeBytes,
+                    dateModifiedSec = inspected.source.dateModifiedSec,
+                    mediaStoreId = inspected.source.mediaStoreId,
+                    // Never clobber saved position while awaiting user prompt or starting fresh before playing
+                    preserveExistingPositionIfZero = promptPosition != null || (decision is ResumeDecision.StartFresh && !decision.wasExplicitRestart && resumeBehavior == ResumeBehavior.ASK),
+                    explicitlyRestarted = wasExplicitRestartRequested,
                 )
             }
             startPositionTicker()
@@ -354,28 +552,71 @@ class VideoPlaybackManager(
 
     fun confirmResumeFromSaved() {
         val pos = _uiState.value.pendingResumePositionMs ?: return
+        awaitingResumeChoice = false
+        wasExplicitRestartRequested = false
+        val resolvedDur = _uiState.value.durationMs
+        val safePos = if (resolvedDur > 0L) VideoSeekHelper.clampSeekTarget(pos, resolvedDur) else pos
+        currentResumeDecision = ResumeDecision.AutoResume(
+            positionMs = safePos,
+            statusLabel = "Resumed from ${com.example.util.Formatters.formatDuration(safePos)}",
+        )
         _uiState.update { it.copy(pendingResumePositionMs = null) }
-        player?.let {
-            it.seekTo(pos)
-            it.play()
-        }
+        seekTo(safePos)
+        play()
+        refreshDiagnosticReport(resolvedDur, player?.isCurrentMediaItemSeekable)
     }
 
     fun restartFromBeginning() {
-        _uiState.update { it.copy(pendingResumePositionMs = null) }
-        player?.let {
-            it.seekTo(0L)
-            it.play()
+        awaitingResumeChoice = false
+        wasExplicitRestartRequested = true
+        val entry = _uiState.value.currentEntry
+        val dur = _uiState.value.durationMs
+        currentResumeDecision = ResumeDecision.StartFresh(
+            wasExplicitRestart = true,
+            statusLabel = "Restarted from beginning by user",
+        )
+        _uiState.update { it.copy(pendingResumePositionMs = null, positionMs = 0L) }
+        seekToInternal(0L, allowWhenPrompting = true)
+        play()
+        if (entry != null) {
+            scope.launch(Dispatchers.IO) {
+                historyRepository.markExplicitlyRestarted(
+                    mediaUri = entry.uri,
+                    title = entry.title,
+                    subtitle = entry.folderName.ifBlank { "Video" },
+                    durationMs = dur,
+                    fileName = currentInspection?.source?.fileName ?: entry.fileName,
+                    fileSizeBytes = currentInspection?.source?.fileSizeBytes ?: entry.sizeBytes,
+                    dateModifiedSec = currentInspection?.source?.dateModifiedSec ?: entry.dateModifiedSec,
+                    mediaStoreId = currentInspection?.source?.mediaStoreId ?: entry.mediaStoreId,
+                )
+            }
         }
+        refreshDiagnosticReport(dur, player?.isCurrentMediaItemSeekable)
     }
 
     fun togglePlayPause() {
+        if (_uiState.value.activeEngine == PlaybackEngineKind.ANDROID_MEDIA_PLAYER_FALLBACK) {
+            val mp = fallbackController ?: return
+            if (mp.isPlaying()) {
+                mp.pause()
+                _uiState.update { it.copy(isPlaying = false) }
+                persistCurrentPosition()
+            } else {
+                mp.play()
+                _uiState.update { it.copy(isPlaying = true) }
+                startPositionTicker()
+            }
+            return
+        }
+
         val exo = player ?: return
-        if (exo.isPlaying) {
+        val activeOrBufferingToPlay = exo.isPlaying || (exo.playWhenReady && exo.playbackState == Player.STATE_BUFFERING)
+        if (activeOrBufferingToPlay) {
             exo.pause()
         } else {
             if (exo.playbackState == Player.STATE_ENDED) {
-                exo.seekTo(0L)
+                seekTo(0L)
             }
             if (exo.playbackState == Player.STATE_IDLE) {
                 exo.prepare()
@@ -385,36 +626,86 @@ class VideoPlaybackManager(
     }
 
     fun pause() {
+        if (_uiState.value.activeEngine == PlaybackEngineKind.ANDROID_MEDIA_PLAYER_FALLBACK) {
+            fallbackController?.pause()
+            _uiState.update { it.copy(isPlaying = false) }
+            persistCurrentPosition()
+            return
+        }
         player?.pause()
     }
 
     fun play() {
+        if (_uiState.value.activeEngine == PlaybackEngineKind.ANDROID_MEDIA_PLAYER_FALLBACK) {
+            fallbackController?.play()
+            _uiState.update { it.copy(isPlaying = true) }
+            startPositionTicker()
+            return
+        }
         player?.play()
     }
 
     fun seekTo(positionMs: Long) {
+        seekToInternal(positionMs, allowWhenPrompting = false)
+    }
+
+    private fun seekToInternal(positionMs: Long, allowWhenPrompting: Boolean) {
+        if (!allowWhenPrompting && awaitingResumeChoice) {
+            awaitingResumeChoice = false
+            _uiState.update { it.copy(pendingResumePositionMs = null) }
+        }
+        if (_uiState.value.activeEngine == PlaybackEngineKind.ANDROID_MEDIA_PLAYER_FALLBACK) {
+            val mp = fallbackController ?: return
+            if (!mp.isSeekable) {
+                val reason = _uiState.value.diagnosticReport?.seekFailureReason
+                    ?: "Seeking is not supported by this media container."
+                _uiState.update { it.copy(transientNotice = reason) }
+                return
+            }
+            val dur = VideoSeekHelper.resolveDurationMs(mp.durationMs(), _uiState.value.durationMs)
+            val clamped = VideoSeekHelper.clampSeekTarget(positionMs, dur)
+            pendingSeekTargetMs = clamped
+            pendingSeekSetAtElapsedMs = SystemClock.elapsedRealtime()
+            _uiState.update { it.copy(positionMs = clamped, transientNotice = null) }
+            mp.seekTo(clamped)
+            persistExplicitPosition(clamped, dur)
+            return
+        }
+
         val exo = player ?: return
-        if (exo.playbackState == Player.STATE_READY && !exo.isCurrentMediaItemSeekable) {
+        if (exo.playbackState == Player.STATE_READY && !_uiState.value.isSeekable) {
+            val reason = _uiState.value.diagnosticReport?.seekFailureReason
+                ?: "Seeking is not supported by this media container."
             _uiState.update {
-                it.copy(transientNotice = "Seeking is not supported by this media container.")
+                it.copy(transientNotice = reason)
             }
             return
         }
         val exoDur = exo.duration.takeIf { d -> d != C.TIME_UNSET && d > 0L } ?: 0L
         val dur = VideoSeekHelper.resolveDurationMs(exoDur, _uiState.value.durationMs)
         val clamped = VideoSeekHelper.clampSeekTarget(positionMs, dur)
-        val itemIdx = exo.currentMediaItemIndex.takeIf { it >= 0 } ?: 0
 
+        if (clamped > 3_000L) {
+            wasExplicitRestartRequested = false
+        }
         pendingSeekTargetMs = clamped
         pendingSeekSetAtElapsedMs = SystemClock.elapsedRealtime()
         _uiState.update { it.copy(positionMs = clamped, transientNotice = null) }
-        exo.seekTo(itemIdx, clamped)
+        exo.seekTo(clamped)
+        persistExplicitPosition(clamped, dur)
+        if (positionTickerJob?.isActive != true) {
+            startPositionTicker()
+        }
     }
 
     fun seekBy(deltaMs: Long) {
-        val exo = player ?: return
-        val basePos = pendingSeekTargetMs ?: exo.currentPosition.coerceAtLeast(0L)
-        seekTo(basePos + deltaMs)
+        val currentBase = when (_uiState.value.activeEngine) {
+            PlaybackEngineKind.ANDROID_MEDIA_PLAYER_FALLBACK ->
+                pendingSeekTargetMs ?: fallbackController?.currentPositionMs() ?: _uiState.value.positionMs
+            PlaybackEngineKind.MEDIA3_EXOPLAYER ->
+                pendingSeekTargetMs ?: player?.currentPosition?.coerceAtLeast(0L) ?: _uiState.value.positionMs
+        }
+        seekTo(currentBase + deltaMs)
     }
 
     fun clearTransientNotice() {
@@ -422,52 +713,59 @@ class VideoPlaybackManager(
     }
 
     fun playNextVideo() {
-        val exo = player ?: return
-        if (exo.hasNextMediaItem()) {
+        val nextIdx = _uiState.value.currentIndex + 1
+        if (nextIdx in currentQueue.indices) {
             persistCurrentPosition()
-            exo.seekToNextMediaItem()
-            exo.prepare()
-            exo.play()
+            startPlayback(currentQueue, nextIdx)
         }
     }
 
     fun playPreviousVideo() {
-        val exo = player ?: return
-        if (exo.currentPosition > 4000L) {
-            exo.seekTo(0L)
-        } else if (exo.hasPreviousMediaItem()) {
+        val pos = currentActivePositionMs()
+        val prevIdx = _uiState.value.currentIndex - 1
+        if (pos > 4000L) {
+            seekTo(0L)
+        } else if (prevIdx in currentQueue.indices) {
             persistCurrentPosition()
-            exo.seekToPreviousMediaItem()
-            exo.prepare()
-            exo.play()
+            startPlayback(currentQueue, prevIdx)
         } else {
-            exo.seekTo(0L)
+            seekTo(0L)
         }
     }
 
     fun setPermanentSpeed(speed: Float) {
         val clamped = speed.coerceIn(0.25f, 2.0f)
         _uiState.update { it.copy(permanentSpeed = clamped, isTemp2xActive = false) }
-        player?.setPlaybackSpeed(clamped)
+        if (_uiState.value.activeEngine == PlaybackEngineKind.ANDROID_MEDIA_PLAYER_FALLBACK) {
+            fallbackController?.setSpeed(clamped)
+        } else {
+            player?.setPlaybackSpeed(clamped)
+        }
         scope.launch(Dispatchers.IO) {
             settingsRepository.updateDefaultVideoSpeed(clamped)
         }
     }
 
     fun beginTemporary2xSpeed() {
-        val exo = player ?: return
         if (!_uiState.value.isTemp2xActive) {
             _uiState.update { it.copy(isTemp2xActive = true) }
-            exo.setPlaybackSpeed(2.0f)
+            if (_uiState.value.activeEngine == PlaybackEngineKind.ANDROID_MEDIA_PLAYER_FALLBACK) {
+                fallbackController?.setSpeed(2.0f)
+            } else {
+                player?.setPlaybackSpeed(2.0f)
+            }
         }
     }
 
     fun endTemporary2xSpeed() {
-        val exo = player ?: return
         if (_uiState.value.isTemp2xActive) {
             val restore = _uiState.value.permanentSpeed
             _uiState.update { it.copy(isTemp2xActive = false) }
-            exo.setPlaybackSpeed(restore)
+            if (_uiState.value.activeEngine == PlaybackEngineKind.ANDROID_MEDIA_PLAYER_FALLBACK) {
+                fallbackController?.setSpeed(restore)
+            } else {
+                player?.setPlaybackSpeed(restore)
+            }
         }
     }
 
@@ -597,7 +895,7 @@ class VideoPlaybackManager(
 
     fun addBookmarkAtCurrentPosition(customLabel: String? = null) {
         val entry = _uiState.value.currentEntry ?: return
-        val pos = player?.currentPosition?.coerceAtLeast(0L) ?: _uiState.value.positionMs
+        val pos = currentActivePositionMs()
         val label = customLabel?.takeIf { it.isNotBlank() }
             ?: "Bookmark @ ${com.example.util.Formatters.formatDuration(pos)}"
         scope.launch(Dispatchers.IO) {
@@ -643,10 +941,7 @@ class VideoPlaybackManager(
                 val rem = (sleepElapsedDeadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
                 if (rem == 0L) {
                     sleepElapsedDeadlineMs = 0L
-                    player?.apply {
-                        playWhenReady = false
-                        pause()
-                    }
+                    pause()
                     _uiState.update {
                         it.copy(
                             sleepTimerRemainingMs = null,
@@ -695,6 +990,7 @@ class VideoPlaybackManager(
             if (updatedQueue.isEmpty()) {
                 positionTickerJob?.cancel()
                 sleepTimerJob?.cancel()
+                releaseFallbackController()
                 exo?.stop()
                 exo?.clearMediaItems()
                 _uiState.update {
@@ -707,6 +1003,7 @@ class VideoPlaybackManager(
                         positionMs = 0L,
                         durationMs = 0L,
                         hasRenderedFirstFrame = false,
+                        diagnosticReport = null,
                     )
                 }
             } else {
@@ -736,6 +1033,12 @@ class VideoPlaybackManager(
     }
 
     fun retry() {
+        val entry = _uiState.value.currentEntry
+        if (entry != null && currentQueue.isNotEmpty()) {
+            val pos = currentActivePositionMs()
+            startPlayback(currentQueue, _uiState.value.currentIndex.coerceAtLeast(0), explicitStartPosMs = pos)
+            return
+        }
         val exo = player ?: return
         val idx = exo.currentMediaItemIndex.coerceAtLeast(0)
         val pos = exo.currentPosition.coerceAtLeast(0L)
@@ -743,6 +1046,10 @@ class VideoPlaybackManager(
         exo.seekTo(idx, pos)
         exo.prepare()
         exo.play()
+    }
+
+    fun onAppBackgrounded() {
+        persistCurrentPosition()
     }
 
     fun onHostLeavingPlayerScreen() {
@@ -753,9 +1060,11 @@ class VideoPlaybackManager(
     }
 
     fun releasePlayer() {
+        startJob?.cancel()
         positionTickerJob?.cancel()
         sleepTimerJob?.cancel()
         persistCurrentPosition()
+        releaseFallbackController()
         player?.release()
         player = null
         _uiState.update {
@@ -764,9 +1073,214 @@ class VideoPlaybackManager(
                 isBuffering = false,
                 hasRenderedFirstFrame = false,
                 audioOnlyBackground = false,
+                activeEngine = PlaybackEngineKind.MEDIA3_EXOPLAYER,
                 sleepTimerRemainingMs = null,
             )
         }
+    }
+
+    private fun maybeProbeFallbackEngine(
+        startPosMs: Long,
+        playWhenReady: Boolean,
+        reasonPrefix: String,
+        onFallbackAlsoFailed: ((String) -> Unit)? = null,
+    ) {
+        val entry = _uiState.value.currentEntry ?: return
+        val inspection = currentInspection ?: return
+        if (fallbackAttemptedForCurrentItem) {
+            onFallbackAlsoFailed?.invoke(fallbackFailureReason ?: reasonPrefix)
+            return
+        }
+        if (inspection.source.isLocalOrContent && !inspection.source.isRandomAccessSeekable) {
+            fallbackAttemptedForCurrentItem = true
+            fallbackFailureReason = inspection.source.accessFailureReason ?: "Stream does not support random-access seeking."
+            refreshDiagnosticReport(_uiState.value.durationMs, player?.isCurrentMediaItemSeekable)
+            onFallbackAlsoFailed?.invoke(fallbackFailureReason!!)
+            return
+        }
+        val container = inspection.probe.container
+        if (container == DetectedContainer.HLS || container == DetectedContainer.DASH) {
+            fallbackAttemptedForCurrentItem = true
+            fallbackFailureReason = "Adaptive manifest playback stays on Media3 ExoPlayer."
+            onFallbackAlsoFailed?.invoke(fallbackFailureReason!!)
+            return
+        }
+
+        fallbackAttemptedForCurrentItem = true
+        val probeGen = playbackGeneration
+        val speed = if (_uiState.value.isTemp2xActive) 2.0f else _uiState.value.permanentSpeed
+
+        val controller = FallbackMediaPlayerController(
+            context = context,
+            onPrepared = { durMs, mpSeekable, vw, vh ->
+                if (probeGen != playbackGeneration) {
+                    releaseFallbackController()
+                    return@FallbackMediaPlayerController
+                }
+                if (mpSeekable && durMs > 0L) {
+                    // Fallback succeeds where ExoPlayer could not seek or parse!
+                    player?.apply {
+                        this.playWhenReady = false
+                        pause()
+                        stop()
+                    }
+                    fallbackFailureReason = null
+                    _uiState.update {
+                        it.copy(
+                            activeEngine = PlaybackEngineKind.ANDROID_MEDIA_PLAYER_FALLBACK,
+                            durationMs = durMs,
+                            isSeekable = true,
+                            seekUnsupportedReason = null,
+                            videoWidth = if (vw > 0) vw else it.videoWidth,
+                            videoHeight = if (vh > 0) vh else it.videoHeight,
+                            isPlaying = playWhenReady,
+                            isBuffering = false,
+                            errorMessage = null,
+                            hasRenderedFirstFrame = true,
+                        )
+                    }
+                    fallbackController?.attachSurfaceHolder(fallbackSurfaceHolder)
+                    refreshDiagnosticReport(
+                        durationMs = durMs,
+                        exoSeekable = false,
+                        fallbackSeekable = true,
+                    )
+                    startPositionTicker()
+                } else if (onFallbackAlsoFailed != null && durMs >= 0L) {
+                    // ExoPlayer failed completely, but MediaPlayer can at least play unseekable media
+                    player?.stop()
+                    fallbackFailureReason = "Platform MediaPlayer opened stream without seek support."
+                    _uiState.update {
+                        it.copy(
+                            activeEngine = PlaybackEngineKind.ANDROID_MEDIA_PLAYER_FALLBACK,
+                            durationMs = durMs.coerceAtLeast(it.durationMs),
+                            isSeekable = false,
+                            seekUnsupportedReason = fallbackFailureReason,
+                            videoWidth = if (vw > 0) vw else it.videoWidth,
+                            videoHeight = if (vh > 0) vh else it.videoHeight,
+                            isPlaying = playWhenReady,
+                            isBuffering = false,
+                            errorMessage = null,
+                            hasRenderedFirstFrame = true,
+                        )
+                    }
+                    fallbackController?.attachSurfaceHolder(fallbackSurfaceHolder)
+                    refreshDiagnosticReport(
+                        durationMs = durMs.coerceAtLeast(_uiState.value.durationMs),
+                        exoSeekable = false,
+                        fallbackSeekable = false,
+                    )
+                    startPositionTicker()
+                } else {
+                    fallbackFailureReason = "$reasonPrefix; Android MediaPlayer fallback also did not expose seeking."
+                    releaseFallbackController()
+                    refreshDiagnosticReport(
+                        durationMs = _uiState.value.durationMs,
+                        exoSeekable = player?.isCurrentMediaItemSeekable,
+                        fallbackSeekable = false,
+                    )
+                    onFallbackAlsoFailed?.invoke(fallbackFailureReason!!)
+                }
+            },
+            onSeekComplete = { posMs ->
+                if (probeGen != playbackGeneration) return@FallbackMediaPlayerController
+                pendingSeekTargetMs = null
+                _uiState.update { it.copy(positionMs = posMs) }
+                persistCurrentPosition()
+            },
+            onCompletion = {
+                if (probeGen != playbackGeneration) return@FallbackMediaPlayerController
+                _uiState.update { it.copy(isPlaying = false) }
+                persistCurrentPosition(completed = true)
+            },
+            onError = { errReason ->
+                if (probeGen != playbackGeneration) return@FallbackMediaPlayerController
+                fallbackFailureReason = "$reasonPrefix; $errReason"
+                releaseFallbackController()
+                refreshDiagnosticReport(
+                    durationMs = _uiState.value.durationMs,
+                    exoSeekable = player?.isCurrentMediaItemSeekable,
+                    fallbackSeekable = false,
+                )
+                onFallbackAlsoFailed?.invoke(fallbackFailureReason!!)
+            },
+        )
+        fallbackController = controller
+        controller.prepare(
+            uriString = entry.uri,
+            startPosMs = startPosMs,
+            playWhenReady = playWhenReady,
+            speed = speed,
+        )
+    }
+
+    private fun publishExoPlayerError(error: PlaybackException, extraDetail: String?) {
+        val base = when (error.errorCode) {
+            PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ->
+                "File not found. It may have been moved or deleted."
+            PlaybackException.ERROR_CODE_IO_NO_PERMISSION ->
+                "Permission denied for this media file."
+            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FAILED ->
+                "Video or audio decoder failed on this device."
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
+                "Network connection failed or timed out."
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ->
+                "Unsupported or corrupted media container."
+            else -> "Playback error (${error.errorCodeName})."
+        }
+        val full = if (!extraDetail.isNullOrBlank()) "$base\n$extraDetail" else base
+        _uiState.update {
+            it.copy(
+                errorMessage = full,
+                isPlaying = false,
+                isBuffering = false,
+            )
+        }
+        refreshDiagnosticReport(
+            durationMs = _uiState.value.durationMs,
+            exoSeekable = false,
+            playerError = base,
+        )
+    }
+
+    private fun refreshDiagnosticReport(
+        durationMs: Long,
+        exoSeekable: Boolean?,
+        fallbackSeekable: Boolean? = fallbackController?.isSeekable,
+        playerError: String? = null,
+    ) {
+        val decision = currentResumeDecision
+        val report = MediaContainerInspector.buildDiagnosticReport(
+            inspection = currentInspection,
+            observation = latestObservation,
+            engineKind = _uiState.value.activeEngine,
+            durationMs = durationMs,
+            exoSeekable = exoSeekable,
+            fallbackSeekable = fallbackSeekable,
+            fallbackReasonIfFailed = fallbackFailureReason,
+            resumeStatus = decision?.statusLabel ?: "Not initialized",
+            resumeFailureReason = decision?.failureReason,
+            playerError = playerError,
+        )
+        _uiState.update {
+            it.copy(
+                diagnosticReport = report,
+                isSeekable = if (exoSeekable != null || _uiState.value.activeEngine == PlaybackEngineKind.ANDROID_MEDIA_PLAYER_FALLBACK) {
+                    report.isSeekable
+                } else {
+                    it.isSeekable
+                },
+                seekUnsupportedReason = report.seekFailureReason,
+            )
+        }
+    }
+
+    private fun releaseFallbackController() {
+        fallbackController?.release()
+        fallbackController = null
     }
 
     private suspend fun reloadCurrentItemWithSubtitle(
@@ -843,11 +1357,24 @@ class VideoPlaybackManager(
         }
     }
 
-    private fun buildMediaItem(entry: VideoQueueEntry, sub: ExternalSubtitleEntity?): MediaItem {
+    private fun buildMediaSource(
+        entry: VideoQueueEntry,
+        sub: ExternalSubtitleEntity?,
+        inspection: MediaInspectionBundle?,
+        generation: Long,
+    ): MediaSource {
         val builder = MediaItem.Builder()
             .setMediaId(entry.uri)
             .setUri(Uri.parse(entry.uri))
             .setMediaMetadata(MediaMetadata.Builder().setTitle(entry.title).build())
+
+        // Provide explicit MIME hint for adaptive manifests so DefaultMediaSourceFactory routes HLS/DASH reliably
+        val detected = inspection?.probe?.container
+        if (detected == DetectedContainer.HLS) {
+            builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        } else if (detected == DetectedContainer.DASH) {
+            builder.setMimeType(MimeTypes.APPLICATION_MPD)
+        }
 
         if (sub != null) {
             val subConfig = MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.subtitleUri))
@@ -858,7 +1385,19 @@ class VideoPlaybackManager(
                 .build()
             builder.setSubtitleConfigurations(listOf(subConfig))
         }
-        return builder.build()
+
+        val mediaItem = builder.build()
+        val extractorsFactory = MediaContainerInspector.createExtractorsFactoryFor(inspection) { observation ->
+            scope.launch {
+                if (generation != playbackGeneration) return@launch
+                latestObservation = observation
+                refreshDiagnosticReport(
+                    durationMs = _uiState.value.durationMs,
+                    exoSeekable = if (player?.playbackState == Player.STATE_READY) player?.isCurrentMediaItemSeekable else null,
+                )
+            }
+        }
+        return DefaultMediaSourceFactory(context, extractorsFactory).createMediaSource(mediaItem)
     }
 
     private fun parseTracks(tracks: Tracks, exo: ExoPlayer) {
@@ -931,40 +1470,116 @@ class VideoPlaybackManager(
         positionTickerJob = scope.launch {
             var tickCounter = 0
             while (isActive) {
-                val exo = player ?: break
-                val rawPos = exo.currentPosition.coerceAtLeast(0L)
-                val exoDur = exo.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
-                val dur = VideoSeekHelper.resolveDurationMs(exoDur, _uiState.value.durationMs)
-                val pending = pendingSeekTargetMs
-                val displayPos = if (pending != null) {
-                    val elapsedSinceSeek = SystemClock.elapsedRealtime() - pendingSeekSetAtElapsedMs
-                    if (kotlin.math.abs(rawPos - pending) < 1_500L || elapsedSinceSeek > 900L) {
-                        pendingSeekTargetMs = null
-                        rawPos
-                    } else {
-                        pending
+                if (_uiState.value.activeEngine == PlaybackEngineKind.ANDROID_MEDIA_PLAYER_FALLBACK) {
+                    val mp = fallbackController ?: break
+                    val rawPos = mp.currentPositionMs()
+                    val dur = VideoSeekHelper.resolveDurationMs(mp.durationMs(), _uiState.value.durationMs)
+                    val displayPos = pendingSeekTargetMs ?: rawPos
+                    val playing = mp.isPlaying()
+                    _uiState.update {
+                        it.copy(positionMs = displayPos, durationMs = dur, isPlaying = playing)
+                    }
+                    tickCounter++
+                    if (tickCounter % 7 == 0 && playing) {
+                        persistCurrentPosition()
                     }
                 } else {
-                    rawPos
-                }
-                _uiState.update { it.copy(positionMs = displayPos, durationMs = dur) }
-                tickCounter++
-                if (tickCounter % 10 == 0 && exo.isPlaying) {
-                    persistCurrentPosition()
+                    val exo = player ?: break
+                    val rawPos = exo.currentPosition.coerceAtLeast(0L)
+                    val exoDur = exo.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+                    val dur = VideoSeekHelper.resolveDurationMs(exoDur, _uiState.value.durationMs)
+                    val pending = pendingSeekTargetMs
+                    val displayPos = if (pending != null) {
+                        val elapsedSinceSeek = SystemClock.elapsedRealtime() - pendingSeekSetAtElapsedMs
+                        val settledReady = exo.playbackState == Player.STATE_READY &&
+                            (kotlin.math.abs(rawPos - pending) < 2_000L || elapsedSinceSeek > 350L)
+                        if (settledReady) {
+                            pendingSeekTargetMs = null
+                            rawPos
+                        } else {
+                            pending
+                        }
+                    } else {
+                        rawPos
+                    }
+                    _uiState.update { it.copy(positionMs = displayPos, durationMs = dur) }
+                    tickCounter++
+                    if (tickCounter % 7 == 0 && exo.isPlaying) {
+                        persistCurrentPosition()
+                    }
                 }
                 delay(300L)
             }
         }
     }
 
-    private fun persistCurrentPosition(completed: Boolean = false) {
-        val exo = player ?: return
+    private fun currentActivePositionMs(): Long {
+        return when (_uiState.value.activeEngine) {
+            PlaybackEngineKind.ANDROID_MEDIA_PLAYER_FALLBACK ->
+                fallbackController?.currentPositionMs() ?: _uiState.value.positionMs
+            PlaybackEngineKind.MEDIA3_EXOPLAYER ->
+                player?.currentPosition?.coerceAtLeast(0L) ?: _uiState.value.positionMs
+        }
+    }
+
+    private fun persistDurationIfNeeded(durationMs: Long) {
         val entry = _uiState.value.currentEntry ?: return
-        val exoDur = exo.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
-        val dur = VideoSeekHelper.resolveDurationMs(exoDur, entry.durationMs)
-        val pos = if (completed) 0L else exo.currentPosition.coerceAtLeast(0L)
+        if (durationMs <= 0L) return
         scope.launch(Dispatchers.IO) {
-            historyRepository.updatePosition(entry.uri, pos, dur)
+            historyRepository.updatePosition(
+                mediaUri = entry.uri,
+                positionMs = 0L,
+                durationMs = durationMs,
+                allowResetToZero = false,
+                fileName = currentInspection?.source?.fileName ?: entry.fileName,
+                fileSizeBytes = currentInspection?.source?.fileSizeBytes ?: entry.sizeBytes,
+                dateModifiedSec = currentInspection?.source?.dateModifiedSec ?: entry.dateModifiedSec,
+                mediaStoreId = currentInspection?.source?.mediaStoreId ?: entry.mediaStoreId,
+            )
+        }
+    }
+
+    private fun persistExplicitPosition(positionMs: Long, durationMs: Long) {
+        val entry = _uiState.value.currentEntry ?: return
+        if (awaitingResumeChoice) return
+        scope.launch(Dispatchers.IO) {
+            historyRepository.updatePosition(
+                mediaUri = entry.uri,
+                positionMs = positionMs.coerceAtLeast(0L),
+                durationMs = durationMs,
+                allowResetToZero = wasExplicitRestartRequested,
+                fileName = currentInspection?.source?.fileName ?: entry.fileName,
+                fileSizeBytes = currentInspection?.source?.fileSizeBytes ?: entry.sizeBytes,
+                dateModifiedSec = currentInspection?.source?.dateModifiedSec ?: entry.dateModifiedSec,
+                mediaStoreId = currentInspection?.source?.mediaStoreId ?: entry.mediaStoreId,
+            )
+        }
+    }
+
+    fun persistCurrentPosition(completed: Boolean = false) {
+        if (awaitingResumeChoice && !completed) return
+        val entry = _uiState.value.currentEntry ?: return
+        val dur = when (_uiState.value.activeEngine) {
+            PlaybackEngineKind.ANDROID_MEDIA_PLAYER_FALLBACK ->
+                VideoSeekHelper.resolveDurationMs(fallbackController?.durationMs() ?: 0L, _uiState.value.durationMs)
+            PlaybackEngineKind.MEDIA3_EXOPLAYER -> {
+                val exo = player ?: return
+                val exoDur = exo.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+                VideoSeekHelper.resolveDurationMs(exoDur, _uiState.value.durationMs)
+            }
+        }
+        val pos = if (completed) 0L else (pendingSeekTargetMs ?: currentActivePositionMs()).coerceAtLeast(0L)
+        scope.launch(Dispatchers.IO) {
+            historyRepository.updatePosition(
+                mediaUri = entry.uri,
+                positionMs = pos,
+                durationMs = dur,
+                allowResetToZero = completed || wasExplicitRestartRequested,
+                fileName = currentInspection?.source?.fileName ?: entry.fileName,
+                fileSizeBytes = currentInspection?.source?.fileSizeBytes ?: entry.sizeBytes,
+                dateModifiedSec = currentInspection?.source?.dateModifiedSec ?: entry.dateModifiedSec,
+                mediaStoreId = currentInspection?.source?.mediaStoreId ?: entry.mediaStoreId,
+            )
         }
     }
 
