@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -17,25 +19,33 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PermMedia
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PlaylistAdd
+import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.VideoLibrary
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -72,6 +82,7 @@ import com.example.domain.model.MediaTechnicalInfo
 import com.example.domain.model.SortOrder
 import com.example.player.AudioPlaybackUiState
 import com.example.player.AudioProgressState
+import com.example.ui.viewmodel.PendingDeleteRequest
 import com.example.util.Formatters
 import com.example.util.MediaAccessLevel
 import com.example.util.PermissionState
@@ -609,6 +620,408 @@ fun SortPickerDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SleepTimerDialog(
+    title: String,
+    remainingMs: Long?,
+    configuredDurationMs: Long,
+    isCompleted: Boolean,
+    onStartDurationMs: (Long) -> Unit,
+    onReset: () -> Unit,
+    onCancel: () -> Unit,
+    onDismissCompleted: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val presetsMinutes = remember { listOf(5, 10, 15, 30, 45, 60, 90) }
+    var customHours by remember { mutableStateOf(0) }
+    var customMinutes by remember { mutableStateOf(20) }
+    val customTotalMs = ((customHours * 60L + customMinutes) * 60_000L).coerceAtLeast(0L)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(Icons.Rounded.Bedtime, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Text(title, style = MaterialTheme.typography.titleLarge)
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (remainingMs != null) {
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                        modifier = Modifier.fillMaxWidth().testTag("sleep_timer_active_card"),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "Remaining Time",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(
+                                text = Formatters.formatDuration(remainingMs),
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.testTag("sleep_timer_remaining_text"),
+                            )
+                            if (configuredDurationMs > 0L) {
+                                Text(
+                                    text = "Target: ${Formatters.formatDuration(configuredDurationMs)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = onReset,
+                                    modifier = Modifier.weight(1f).testTag("sleep_timer_reset_button"),
+                                ) {
+                                    Icon(Icons.Rounded.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Reset")
+                                }
+                                TextButton(
+                                    onClick = onCancel,
+                                    modifier = Modifier.weight(1f).testTag("sleep_timer_cancel_button"),
+                                ) {
+                                    Text("Cancel Timer", color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+                    }
+                } else if (isCompleted) {
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "Sleep timer finished — playback paused.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = onDismissCompleted) {
+                                Text("OK")
+                            }
+                        }
+                    }
+                }
+
+                Text(
+                    text = "Quick Presets",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    presetsMinutes.forEach { mins ->
+                        val presetMs = mins * 60_000L
+                        val selected = remainingMs != null && configuredDurationMs == presetMs
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onStartDurationMs(presetMs) },
+                            label = { Text("${mins}m") },
+                            modifier = Modifier.testTag("sleep_preset_$mins"),
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+
+                Text(
+                    text = "Custom Timer",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    // Hours stepper
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text("Hours", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(
+                                    onClick = { customHours = (customHours - 1).coerceAtLeast(0) },
+                                    modifier = Modifier.size(36.dp).testTag("sleep_hours_minus"),
+                                ) {
+                                    Icon(Icons.Rounded.Remove, contentDescription = "Decrease hours")
+                                }
+                                Text(
+                                    text = "$customHours",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    modifier = Modifier.padding(horizontal = 6.dp),
+                                )
+                                IconButton(
+                                    onClick = { customHours = (customHours + 1).coerceAtMost(12) },
+                                    modifier = Modifier.size(36.dp).testTag("sleep_hours_plus"),
+                                ) {
+                                    Icon(Icons.Rounded.Add, contentDescription = "Increase hours")
+                                }
+                            }
+                        }
+                    }
+
+                    // Minutes stepper
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text("Minutes", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(
+                                    onClick = {
+                                        customMinutes = if (customMinutes <= 0) 59 else customMinutes - 1
+                                    },
+                                    modifier = Modifier.size(36.dp).testTag("sleep_minutes_minus"),
+                                ) {
+                                    Icon(Icons.Rounded.Remove, contentDescription = "Decrease minutes")
+                                }
+                                Text(
+                                    text = "%02d".format(customMinutes),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    modifier = Modifier.padding(horizontal = 6.dp),
+                                )
+                                IconButton(
+                                    onClick = {
+                                        customMinutes = if (customMinutes >= 59) 0 else customMinutes + 1
+                                    },
+                                    modifier = Modifier.size(36.dp).testTag("sleep_minutes_plus"),
+                                ) {
+                                    Icon(Icons.Rounded.Add, contentDescription = "Increase minutes")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Button(
+                    onClick = { if (customTotalMs > 0L) onStartDurationMs(customTotalMs) },
+                    enabled = customTotalMs > 0L,
+                    modifier = Modifier.fillMaxWidth().testTag("sleep_timer_start_custom"),
+                ) {
+                    Text(
+                        if (customHours > 0) "Start Timer (${customHours}h ${customMinutes}m)"
+                        else "Start Timer (${customMinutes}m)",
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        },
+    )
+}
+
+data class MediaContextAction(
+    val label: String,
+    val icon: ImageVector,
+    val isDestructive: Boolean = false,
+    val testTag: String? = null,
+    val onClick: () -> Unit,
+)
+
+@Composable
+fun MediaContextActionDialog(
+    title: String,
+    subtitle: String? = null,
+    actions: List<MediaContextAction>,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                actions.forEach { action ->
+                    val contentColor = if (action.isDestructive) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                onDismiss()
+                                action.onClick()
+                            }
+                            .padding(horizontal = 10.dp, vertical = 12.dp)
+                            .let { m -> if (action.testTag != null) m.testTag(action.testTag) else m },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Icon(
+                            imageVector = action.icon,
+                            contentDescription = null,
+                            tint = contentColor,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Text(
+                            text = action.label,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = contentColor,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+@Composable
+fun ConfirmDeleteMediaDialog(
+    request: PendingDeleteRequest,
+    isDeleting: Boolean,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val count = request.items.size
+    val singleItem = request.items.singleOrNull()
+    AlertDialog(
+        onDismissRequest = { if (!isDeleting) onDismiss() },
+        modifier = Modifier.testTag("delete_confirm_dialog"),
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.DeleteOutline,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+            )
+        },
+        title = {
+            Text(
+                text = if (count == 1) "Delete Media File?" else "Delete $count Media Files?",
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (singleItem != null) {
+                    Text(
+                        text = "Permanently delete \"${singleItem.fileName}\" from device storage? This cannot be undone.",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                } else {
+                    Text(
+                        text = "Permanently delete $count selected files from device storage? This cannot be undone.",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        request.items.take(5).forEach { item ->
+                            Text(
+                                text = "• ${item.fileName}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (count > 5) {
+                            Text(
+                                text = "• and ${count - 5} more",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                enabled = !isDeleting,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError,
+                ),
+                modifier = Modifier.testTag("delete_confirm_button"),
+            ) {
+                Text(if (isDeleting) "Deleting..." else "Delete")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                enabled = !isDeleting,
+                modifier = Modifier.testTag("delete_cancel_button"),
+            ) {
+                Text("Cancel")
+            }
         },
     )
 }

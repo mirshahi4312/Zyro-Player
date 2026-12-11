@@ -2,11 +2,15 @@ package com.example.ui.screens
 
 import android.app.Activity
 import android.app.PictureInPictureParams
+import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.os.Build
+import android.provider.Settings
 import android.util.Rational
 import android.util.TypedValue
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -14,9 +18,11 @@ import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -41,11 +47,17 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.VolumeDown
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Bookmarks
+import androidx.compose.material.icons.rounded.BrightnessHigh
+import androidx.compose.material.icons.rounded.BrightnessLow
+import androidx.compose.material.icons.rounded.BrightnessMedium
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FastForward
@@ -73,6 +85,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -80,7 +93,6 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -91,6 +103,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -98,9 +111,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -108,15 +124,29 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.example.domain.model.OrientationPreference
 import com.example.domain.model.VideoScreenSizeMode
+import com.example.player.VideoGestureMath
+import com.example.player.VideoGestureMode
+import com.example.player.VideoSeekHelper
+import com.example.ui.components.SleepTimerDialog
 import com.example.ui.viewmodel.ZyroViewModel
 import com.example.util.Formatters
 import kotlinx.coroutines.delay
+
+private enum class GestureHudType { VOLUME, BRIGHTNESS }
+
+private data class GestureHudOverlayState(
+    val type: GestureHudType,
+    val percentage: Int,
+    val fraction: Float,
+    val isDragging: Boolean,
+)
 
 @OptIn(UnstableApi::class)
 @kotlin.OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -136,11 +166,20 @@ fun VideoPlayerScreen(
     val bookmarks by videoManager.observeBookmarksForCurrent().collectAsStateWithLifecycle(initialValue = emptyList())
 
     val exoPlayer = remember { videoManager.getOrCreatePlayer() }
+    val audioManager = remember(context) {
+        context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    }
+    val initialWindowBrightness = remember(activity) {
+        activity?.window?.attributes?.screenBrightness
+            ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+    }
 
     var controlsVisible by remember { mutableStateOf(true) }
     var gestureHudText by remember { mutableStateOf<String?>(null) }
+    var levelHudState by remember { mutableStateOf<GestureHudOverlayState?>(null) }
     var dragSeekPreviewMs by remember { mutableStateOf<Long?>(null) }
     var isScrubbing by remember { mutableStateOf(false) }
+    var hasScrubbed by remember { mutableStateOf(false) }
     var scrubPositionMs by remember { mutableFloatStateOf(0f) }
 
     var showSpeedSheet by remember { mutableStateOf(false) }
@@ -150,13 +189,18 @@ fun VideoPlayerScreen(
     var showSleepTimerDialog by remember { mutableStateOf(false) }
     var showMoreMenu by remember { mutableStateOf(false) }
 
+    val latestUiState by rememberUpdatedState(uiState)
+    val latestGesturesEnabled by rememberUpdatedState(settings.gesturesEnabled)
+    val latestDoubleTapSeekSec by rememberUpdatedState(settings.doubleTapSeekSeconds)
+    val latestLongPress2xEnabled by rememberUpdatedState(settings.longPress2xEnabled)
+
     val subtitlePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         uri?.let { videoManager.loadExternalSubtitle(it) }
     }
 
-    // Apply orientation preference on entry and restore on exit
+    // Apply orientation preference & immersive bars on entry, and restore orientation, bars, and window brightness on exit
     DisposableEffect(activity, settings.videoOrientation) {
         val pref = OrientationPreference.fromId(settings.videoOrientation)
         activity?.requestedOrientation = when (pref) {
@@ -175,6 +219,9 @@ fun VideoPlayerScreen(
         onDispose {
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             if (window != null) {
+                val lp = window.attributes
+                lp.screenBrightness = initialWindowBrightness
+                window.attributes = lp
                 val controller = WindowCompat.getInsetsController(window, view)
                 controller.show(WindowInsetsCompat.Type.systemBars())
             }
@@ -189,11 +236,29 @@ fun VideoPlayerScreen(
         }
     }
 
-    // Auto-clear transient gesture HUD
+    // Surface unseekable-container / transient notices
+    LaunchedEffect(uiState.transientNotice) {
+        uiState.transientNotice?.let { notice ->
+            gestureHudText = notice
+            delay(1800L)
+            videoManager.clearTransientNotice()
+        }
+    }
+
+    // Auto-clear transient text HUD
     LaunchedEffect(gestureHudText) {
         if (gestureHudText != null) {
-            delay(1100L)
+            delay(1200L)
             gestureHudText = null
+        }
+    }
+
+    // Auto-hide volume/brightness HUD shortly after drag finishes
+    LaunchedEffect(levelHudState?.isDragging, levelHudState?.percentage, levelHudState?.type) {
+        val current = levelHudState
+        if (current != null && !current.isDragging) {
+            delay(900L)
+            levelHudState = null
         }
     }
 
@@ -209,6 +274,8 @@ fun VideoPlayerScreen(
             .testTag("video_player_screen"),
     ) {
         val totalWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+        val totalHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+        val edgeGuardPx = with(LocalDensity.current) { 24.dp.toPx() }
 
         // Real ExoPlayer Surface + SubtitleView
         AndroidView(
@@ -237,12 +304,12 @@ fun VideoPlayerScreen(
             modifier = Modifier.fillMaxSize(),
         )
 
-        // Gesture capture layer (Tap, Double Tap Left/Right, Long Press 2x, Horizontal Drag Seek)
+        // Gesture capture layer (Tap, Double Tap Left/Right, Long Press 2x, Horizontal Drag Seek, Left Brightness, Right Volume)
         if (!isInPipMode) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(settings.gesturesEnabled, settings.doubleTapSeekSeconds, settings.longPress2xEnabled) {
+                    .pointerInput(Unit) {
                         detectTapGestures(
                             onPress = {
                                 tryAwaitRelease()
@@ -252,49 +319,199 @@ fun VideoPlayerScreen(
                                 controlsVisible = !controlsVisible
                             },
                             onDoubleTap = { offset ->
-                                if (!settings.gesturesEnabled) return@detectTapGestures
-                                val seekMs = settings.doubleTapSeekSeconds * 1000L
+                                if (!latestGesturesEnabled) return@detectTapGestures
+                                val seekMs = latestDoubleTapSeekSec * 1000L
                                 if (offset.x < totalWidthPx / 2f) {
                                     videoManager.seekBy(-seekMs)
-                                    gestureHudText = "-${settings.doubleTapSeekSeconds}s"
+                                    gestureHudText = "-${latestDoubleTapSeekSec}s"
                                 } else {
                                     videoManager.seekBy(seekMs)
-                                    gestureHudText = "+${settings.doubleTapSeekSeconds}s"
+                                    gestureHudText = "+${latestDoubleTapSeekSec}s"
                                 }
                             },
                             onLongPress = {
-                                if (settings.gesturesEnabled && settings.longPress2xEnabled) {
+                                if (latestGesturesEnabled && latestLongPress2xEnabled) {
                                     videoManager.beginTemporary2xSpeed()
                                 }
                             },
                         )
                     }
-                    .pointerInput(settings.gesturesEnabled, uiState.durationMs) {
-                        if (!settings.gesturesEnabled) return@pointerInput
-                        var startPosMs = 0L
-                        var accumulatedDx = 0f
-                        detectHorizontalDragGestures(
-                            onDragStart = {
-                                startPosMs = uiState.positionMs
-                                accumulatedDx = 0f
-                                dragSeekPreviewMs = startPosMs
-                            },
-                            onHorizontalDrag = { _, dragAmount ->
-                                accumulatedDx += dragAmount
-                                val dur = uiState.durationMs.coerceAtLeast(1L)
-                                val deltaMs = ((accumulatedDx / totalWidthPx) * 90_000f).toLong()
-                                dragSeekPreviewMs = (startPosMs + deltaMs).coerceIn(0L, dur)
-                            },
-                            onDragEnd = {
-                                dragSeekPreviewMs?.let { target ->
-                                    videoManager.seekTo(target)
+                    .pointerInput(totalWidthPx, totalHeightPx, edgeGuardPx) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            if (!latestGesturesEnabled) return@awaitEachGesture
+                            // Ignore gestures initiated in system edge swipe strips
+                            if (down.position.y < edgeGuardPx || down.position.y > totalHeightPx - edgeGuardPx) {
+                                return@awaitEachGesture
+                            }
+
+                            val startX = down.position.x
+                            val startY = down.position.y
+                            var totalDx = 0f
+                            var totalDy = 0f
+                            var mode = VideoGestureMode.NONE
+                            val touchSlop = viewConfiguration.touchSlop
+                            val gestureSpanPx = (totalHeightPx * 0.65f).coerceAtLeast(120f)
+
+                            // Horizontal seek state
+                            var startSeekPosMs = 0L
+                            var effectiveDurationMs = 0L
+
+                            // Right volume state
+                            val minVol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                audioManager.getStreamMinVolume(AudioManager.STREAM_MUSIC)
+                            } else 0
+                            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(minVol + 1)
+                            var volAccum = 0f
+                            var lastAppliedVol = -1
+
+                            // Left brightness state
+                            var brightnessFrac = 0.5f
+
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                if (event.changes.size > 1) {
+                                    // Cancel active single-finger gesture safely if multi-touch begins
+                                    break
                                 }
-                                dragSeekPreviewMs = null
-                            },
-                            onDragCancel = {
-                                dragSeekPreviewMs = null
-                            },
-                        )
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull() ?: break
+                                if (!change.pressed) {
+                                    break
+                                }
+                                if (change.isConsumed) {
+                                    break
+                                }
+
+                                val delta = change.positionChange()
+                                totalDx += delta.x
+                                totalDy += delta.y
+
+                                if (mode == VideoGestureMode.NONE) {
+                                    val candidate = VideoGestureMath.classifyDragMode(
+                                        startX = startX,
+                                        totalWidthPx = totalWidthPx,
+                                        dx = totalDx,
+                                        dy = totalDy,
+                                        touchSlopPx = touchSlop,
+                                    )
+                                    if (candidate != VideoGestureMode.NONE) {
+                                        mode = candidate
+                                        videoManager.endTemporary2xSpeed()
+                                        when (mode) {
+                                            VideoGestureMode.HORIZONTAL_SEEK -> {
+                                                val exoDur = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+                                                effectiveDurationMs = VideoSeekHelper.resolveDurationMs(exoDur, latestUiState.durationMs)
+                                                startSeekPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                                                if (effectiveDurationMs > 0L) {
+                                                    val deltaMs = ((totalDx / totalWidthPx) * 90_000f).toLong()
+                                                    dragSeekPreviewMs = VideoSeekHelper.clampSeekTarget(startSeekPosMs + deltaMs, effectiveDurationMs)
+                                                }
+                                            }
+                                            VideoGestureMode.RIGHT_VOLUME -> {
+                                                val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                                                lastAppliedVol = curVol
+                                                volAccum = curVol.toFloat()
+                                                val pct = VideoGestureMath.volumePercentage(curVol, minVol, maxVol)
+                                                levelHudState = GestureHudOverlayState(
+                                                    type = GestureHudType.VOLUME,
+                                                    percentage = pct,
+                                                    fraction = pct / 100f,
+                                                    isDragging = true,
+                                                )
+                                            }
+                                            VideoGestureMode.LEFT_BRIGHTNESS -> {
+                                                val curWin = activity?.window?.attributes?.screenBrightness
+                                                    ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                                                val sysBrightness = runCatching {
+                                                    Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS)
+                                                }.getOrNull()
+                                                brightnessFrac = VideoGestureMath.initialBrightnessFraction(curWin, sysBrightness)
+                                                val res = VideoGestureMath.applyBrightnessDragDelta(brightnessFrac, delta.y, gestureSpanPx)
+                                                brightnessFrac = res.fraction
+                                                activity?.window?.let { win ->
+                                                    val lp = win.attributes
+                                                    lp.screenBrightness = res.windowBrightness
+                                                    win.attributes = lp
+                                                }
+                                                levelHudState = GestureHudOverlayState(
+                                                    type = GestureHudType.BRIGHTNESS,
+                                                    percentage = res.percentage,
+                                                    fraction = res.fraction,
+                                                    isDragging = true,
+                                                )
+                                            }
+                                            VideoGestureMode.NONE -> Unit
+                                        }
+                                        change.consume()
+                                    }
+                                } else {
+                                    change.consume()
+                                    when (mode) {
+                                        VideoGestureMode.HORIZONTAL_SEEK -> {
+                                            if (effectiveDurationMs > 0L) {
+                                                val deltaMs = ((totalDx / totalWidthPx) * 90_000f).toLong()
+                                                dragSeekPreviewMs = VideoSeekHelper.clampSeekTarget(startSeekPosMs + deltaMs, effectiveDurationMs)
+                                            }
+                                        }
+                                        VideoGestureMode.RIGHT_VOLUME -> {
+                                            val res = VideoGestureMath.applyVolumeDragDelta(
+                                                currentAccumulator = volAccum,
+                                                deltaY = delta.y,
+                                                gestureSpanPx = gestureSpanPx,
+                                                minVolume = minVol,
+                                                maxVolume = maxVol,
+                                            )
+                                            volAccum = res.accumulator
+                                            if (res.streamStep != lastAppliedVol) {
+                                                lastAppliedVol = res.streamStep
+                                                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, res.streamStep, 0)
+                                            }
+                                            levelHudState = GestureHudOverlayState(
+                                                type = GestureHudType.VOLUME,
+                                                percentage = res.percentage,
+                                                fraction = res.percentage / 100f,
+                                                isDragging = true,
+                                            )
+                                        }
+                                        VideoGestureMode.LEFT_BRIGHTNESS -> {
+                                            val res = VideoGestureMath.applyBrightnessDragDelta(
+                                                currentFraction = brightnessFrac,
+                                                deltaY = delta.y,
+                                                gestureSpanPx = gestureSpanPx,
+                                            )
+                                            brightnessFrac = res.fraction
+                                            activity?.window?.let { win ->
+                                                val lp = win.attributes
+                                                lp.screenBrightness = res.windowBrightness
+                                                win.attributes = lp
+                                            }
+                                            levelHudState = GestureHudOverlayState(
+                                                type = GestureHudType.BRIGHTNESS,
+                                                percentage = res.percentage,
+                                                fraction = res.fraction,
+                                                isDragging = true,
+                                            )
+                                        }
+                                        VideoGestureMode.NONE -> Unit
+                                    }
+                                }
+                            }
+
+                            // Finish gesture cleanly
+                            when (mode) {
+                                VideoGestureMode.HORIZONTAL_SEEK -> {
+                                    dragSeekPreviewMs?.let { target ->
+                                        videoManager.seekTo(target)
+                                    }
+                                    dragSeekPreviewMs = null
+                                }
+                                VideoGestureMode.RIGHT_VOLUME,
+                                VideoGestureMode.LEFT_BRIGHTNESS -> {
+                                    levelHudState = levelHudState?.copy(isDragging = false)
+                                }
+                                VideoGestureMode.NONE -> Unit
+                            }
+                        }
                     },
             )
         }
@@ -305,6 +522,63 @@ fun VideoPlayerScreen(
                 color = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.align(Alignment.Center),
             )
+        }
+
+        // VLC-style Volume / Brightness Gesture HUD Overlay
+        val activeLevelHud = levelHudState
+        if (activeLevelHud != null && !isInPipMode) {
+            val isVol = activeLevelHud.type == GestureHudType.VOLUME
+            val icon = if (isVol) {
+                when {
+                    activeLevelHud.percentage <= 0 -> Icons.AutoMirrored.Rounded.VolumeOff
+                    activeLevelHud.percentage < 45 -> Icons.AutoMirrored.Rounded.VolumeDown
+                    else -> Icons.AutoMirrored.Rounded.VolumeUp
+                }
+            } else {
+                when {
+                    activeLevelHud.percentage < 30 -> Icons.Rounded.BrightnessLow
+                    activeLevelHud.percentage < 70 -> Icons.Rounded.BrightnessMedium
+                    else -> Icons.Rounded.BrightnessHigh
+                }
+            }
+            val accent = if (isVol) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
+            Surface(
+                color = Color(0xD9090B12),
+                shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .width(176.dp)
+                    .testTag("video_gesture_hud"),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = if (isVol) "Volume" else "Brightness",
+                        tint = accent,
+                        modifier = Modifier.size(32.dp),
+                    )
+                    Text(
+                        text = if (isVol) "Volume ${activeLevelHud.percentage}%" else "Brightness ${activeLevelHud.percentage}%",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                    )
+                    LinearProgressIndicator(
+                        progress = { activeLevelHud.fraction.coerceIn(0f, 1f) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                        color = accent,
+                        trackColor = Color.White.copy(alpha = 0.2f),
+                    )
+                }
+            }
         }
 
         // Subtle Feedback Pill for 2x Long Press / Double Tap Seek / Horizontal Swipe Seek
@@ -580,8 +854,14 @@ fun VideoPlayerScreen(
                         .align(Alignment.BottomCenter)
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                 ) {
-                    val durationMs = uiState.durationMs.coerceAtLeast(1L)
-                    val displayPosMs = if (isScrubbing) scrubPositionMs.toLong() else uiState.positionMs
+                    val exoDur = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+                    val actualDurationMs = VideoSeekHelper.resolveDurationMs(exoDur, uiState.durationMs)
+                    val sliderRangeMax = actualDurationMs.coerceAtLeast(1L)
+                    val displayPosMs = if (isScrubbing && hasScrubbed) {
+                        scrubPositionMs.toLong()
+                    } else {
+                        uiState.positionMs
+                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -594,16 +874,21 @@ fun VideoPlayerScreen(
                             color = Color.White,
                         )
                         Slider(
-                            value = displayPosMs.toFloat().coerceIn(0f, durationMs.toFloat()),
+                            value = displayPosMs.toFloat().coerceIn(0f, sliderRangeMax.toFloat()),
+                            enabled = actualDurationMs > 0L,
                             onValueChange = {
                                 isScrubbing = true
+                                hasScrubbed = true
                                 scrubPositionMs = it
                             },
                             onValueChangeFinished = {
-                                videoManager.seekTo(scrubPositionMs.toLong())
+                                if (hasScrubbed && actualDurationMs > 0L) {
+                                    videoManager.seekTo(scrubPositionMs.toLong())
+                                }
                                 isScrubbing = false
+                                hasScrubbed = false
                             },
-                            valueRange = 0f..durationMs.toFloat(),
+                            valueRange = 0f..sliderRangeMax.toFloat(),
                             colors = SliderDefaults.colors(
                                 thumbColor = MaterialTheme.colorScheme.primary,
                                 activeTrackColor = MaterialTheme.colorScheme.primary,
@@ -614,7 +899,7 @@ fun VideoPlayerScreen(
                                 .testTag("video_seek_slider"),
                         )
                         Text(
-                            text = Formatters.formatDuration(uiState.durationMs),
+                            text = Formatters.formatDuration(actualDurationMs),
                             style = MaterialTheme.typography.labelSmall,
                             color = Color(0xFFA8B0C3),
                         )
@@ -939,32 +1224,16 @@ fun VideoPlayerScreen(
 
     // Sleep Timer Dialog
     if (showSleepTimerDialog) {
-        AlertDialog(
-            onDismissRequest = { showSleepTimerDialog = false },
-            title = { Text("Video Sleep Timer") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(15, 30, 45, 60).forEach { mins ->
-                        OutlinedButton(
-                            onClick = { videoManager.startSleepTimer(mins); showSleepTimerDialog = false },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("Stop after $mins minutes")
-                        }
-                    }
-                    if (uiState.sleepTimerRemainingMs != null) {
-                        TextButton(
-                            onClick = { videoManager.cancelSleepTimer(); showSleepTimerDialog = false },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("Cancel Active Timer")
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showSleepTimerDialog = false }) { Text("Close") }
-            },
+        SleepTimerDialog(
+            title = "Video Sleep Timer",
+            remainingMs = uiState.sleepTimerRemainingMs,
+            configuredDurationMs = uiState.sleepTimerDurationMs,
+            isCompleted = uiState.sleepTimerCompleted,
+            onStartDurationMs = { durationMs -> videoManager.startSleepTimerDuration(durationMs) },
+            onReset = { videoManager.resetSleepTimer() },
+            onCancel = { videoManager.cancelSleepTimer() },
+            onDismissCompleted = { videoManager.dismissSleepTimerCompleted() },
+            onDismiss = { showSleepTimerDialog = false },
         )
     }
 }

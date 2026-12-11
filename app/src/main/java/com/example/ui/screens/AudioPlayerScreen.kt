@@ -50,7 +50,6 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -61,7 +60,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -85,6 +83,7 @@ import androidx.media3.common.Player
 import com.example.player.AudioProgressState
 import com.example.ui.components.AddToPlaylistDialog
 import com.example.ui.components.AudioArtworkView
+import com.example.ui.components.SleepTimerDialog
 import com.example.ui.viewmodel.ZyroViewModel
 import com.example.util.Formatters
 import kotlinx.coroutines.flow.StateFlow
@@ -160,6 +159,19 @@ fun AudioPlayerScreen(
                             onClick = { showMoreMenu = false; showAddToPlaylist = true },
                         )
                         DropdownMenuItem(
+                            text = { Text(if (isFavorite) "Remove Favorite" else "Add to Favorites") },
+                            leadingIcon = {
+                                Icon(
+                                    if (isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                                    null,
+                                )
+                            },
+                            onClick = {
+                                showMoreMenu = false
+                                viewModel.toggleFavoriteAudio(track)
+                            },
+                        )
+                        DropdownMenuItem(
                             text = { Text("Share") },
                             leadingIcon = { Icon(Icons.Rounded.Share, null) },
                             onClick = {
@@ -173,6 +185,20 @@ fun AudioPlayerScreen(
                             onClick = {
                                 showMoreMenu = false
                                 viewModel.loadTechnicalInfoForAudio(track)
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.DeleteOutline,
+                                    null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                )
+                            },
+                            onClick = {
+                                showMoreMenu = false
+                                viewModel.requestDeleteAudio(track)
                             },
                         )
                     }
@@ -567,32 +593,16 @@ fun AudioPlayerScreen(
 
     // Sleep Timer Dialog
     if (showSleepTimerDialog) {
-        AlertDialog(
-            onDismissRequest = { showSleepTimerDialog = false },
-            title = { Text("Music Sleep Timer") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(15, 30, 45, 60).forEach { mins ->
-                        OutlinedButton(
-                            onClick = { playbackManager.startSleepTimer(mins); showSleepTimerDialog = false },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("Pause after $mins minutes")
-                        }
-                    }
-                    if (audioState.sleepTimerRemainingMs != null) {
-                        TextButton(
-                            onClick = { playbackManager.cancelSleepTimer(); showSleepTimerDialog = false },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("Cancel Active Timer")
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showSleepTimerDialog = false }) { Text("Close") }
-            },
+        SleepTimerDialog(
+            title = "Music Sleep Timer",
+            remainingMs = audioState.sleepTimerRemainingMs,
+            configuredDurationMs = audioState.sleepTimerDurationMs,
+            isCompleted = audioState.sleepTimerCompleted,
+            onStartDurationMs = { durationMs -> playbackManager.startSleepTimerDuration(durationMs) },
+            onReset = { playbackManager.resetSleepTimer() },
+            onCancel = { playbackManager.cancelSleepTimer() },
+            onDismissCompleted = { playbackManager.dismissSleepTimerCompleted() },
+            onDismiss = { showSleepTimerDialog = false },
         )
     }
 

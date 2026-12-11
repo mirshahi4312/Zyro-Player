@@ -1,5 +1,9 @@
 package com.example.ui.navigation
 
+import android.app.Activity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -47,6 +51,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.ui.components.ConfirmDeleteMediaDialog
 import com.example.ui.components.MediaInfoDialog
 import com.example.ui.components.MiniNowPlayingBar
 import com.example.ui.screens.AudioPlayerScreen
@@ -99,7 +104,25 @@ fun AppNavigation(
     val selectedInfo by viewModel.selectedMediaInfo.collectAsStateWithLifecycle()
     val isLoadingInfo by viewModel.isLoadingInfo.collectAsStateWithLifecycle()
     val statusFeedback by viewModel.statusFeedback.collectAsStateWithLifecycle()
+    val pendingDeleteRequest by viewModel.pendingDeleteRequest.collectAsStateWithLifecycle()
+    val pendingSystemDelete by viewModel.pendingSystemDeleteConfirmation.collectAsStateWithLifecycle()
+    val isDeletingMedia by viewModel.isDeletingMedia.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    val deleteAuthorizationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        viewModel.onSystemDeleteAuthorizationResult(result.resultCode == Activity.RESULT_OK)
+    }
+
+    LaunchedEffect(pendingSystemDelete) {
+        val pending = pendingSystemDelete ?: return@LaunchedEffect
+        runCatching {
+            deleteAuthorizationLauncher.launch(IntentSenderRequest.Builder(pending.intentSender).build())
+        }.onFailure {
+            viewModel.onSystemDeleteAuthorizationResult(false)
+        }
+    }
 
     LaunchedEffect(statusFeedback) {
         statusFeedback?.let { msg ->
@@ -254,6 +277,15 @@ fun AppNavigation(
         isLoading = isLoadingInfo,
         onDismiss = { viewModel.dismissMediaInfo() },
     )
+
+    pendingDeleteRequest?.let { deleteReq ->
+        ConfirmDeleteMediaDialog(
+            request = deleteReq,
+            isDeleting = isDeletingMedia,
+            onConfirm = { viewModel.confirmDeleteFromDialog() },
+            onDismiss = { viewModel.cancelDeletePrompt() },
+        )
+    }
 }
 
 private fun androidx.navigation.NavGraphBuilder.buildNavGraph(

@@ -17,6 +17,7 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.test.core.app.ApplicationProvider
 import com.example.domain.model.AudioItem
+import com.example.domain.model.MediaType
 import com.example.player.AudioPlaybackService
 import com.example.ui.navigation.AppNavigation
 import com.example.ui.theme.ZyroPlayerTheme
@@ -25,7 +26,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -198,6 +201,149 @@ class ZyroUiRobolectricTest {
         serviceController.destroy()
         wav1.delete()
         wav2.delete()
+        }
+    }
+
+    @Test
+    fun `service-backed music sleep timer supports start reset cancel and pauses playback even when ui disconnects`() {
+        runBlocking {
+            val app = ApplicationProvider.getApplicationContext<ZyroApplication>()
+            val wav = createSilentWavFile(app.cacheDir, "sleep_track.wav")
+
+            val serviceController = Robolectric.buildService(AudioPlaybackService::class.java).create()
+            val service = serviceController.get()
+            val binder = service.onBind(
+                Intent("androidx.media3.session.MediaSessionService").setComponent(
+                    ComponentName(app, AudioPlaybackService::class.java),
+                ),
+            )
+            Shadows.shadowOf(app).setComponentNameAndServiceForBindService(
+                ComponentName(app, AudioPlaybackService::class.java),
+                binder,
+            )
+
+            val manager = app.playbackStateManager
+            manager.connect()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            val track = sampleAudioItem(Uri.fromFile(wav).toString(), "Sleep Song")
+            manager.playAudioQueue(listOf(track), 0)
+            repeat(5) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                delay(60L)
+            }
+
+            // Start 5m preset, verify state, reset, then cancel
+            manager.startSleepTimerDuration(5 * 60_000L)
+            repeat(4) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                delay(50L)
+            }
+            assertNotNull(manager.uiState.value.sleepTimerRemainingMs)
+            assertEquals(5 * 60_000L, manager.uiState.value.sleepTimerDurationMs)
+
+            manager.resetSleepTimer()
+            repeat(3) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                delay(50L)
+            }
+            assertNotNull(manager.uiState.value.sleepTimerRemainingMs)
+
+            manager.cancelSleepTimer()
+            repeat(3) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                delay(50L)
+            }
+            assertNull(manager.uiState.value.sleepTimerRemainingMs)
+
+            // Start short countdown, simulate UI leaving/screen lock via disconnect(), and verify service expires and pauses
+            manager.startSleepTimerDuration(200L)
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(50L))
+            manager.disconnect()
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(350L))
+            delay(50L)
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            manager.connect()
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(50L))
+            delay(50L)
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertNull(manager.uiState.value.sleepTimerRemainingMs)
+            assertFalse(manager.uiState.value.isPlaying)
+            assertTrue(manager.uiState.value.sleepTimerCompleted)
+
+            manager.disconnect()
+            serviceController.destroy()
+            wav.delete()
+        }
+    }
+
+    @Test
+    fun `safe file deletion cancels cleanly and on confirmation removes file db entries and playback queue item`() {
+        runBlocking {
+            val app = ApplicationProvider.getApplicationContext<ZyroApplication>()
+            val viewModel = ZyroViewModel(app)
+            val wav1 = createSilentWavFile(app.cacheDir, "delete_me.wav")
+            val wav2 = createSilentWavFile(app.cacheDir, "keep_me.wav")
+            val uri1 = Uri.fromFile(wav1).toString()
+            val uri2 = Uri.fromFile(wav2).toString()
+            val item1 = sampleAudioItem(uri1, "Delete Me")
+            val item2 = sampleAudioItem(uri2, "Keep Me")
+
+            val serviceController = Robolectric.buildService(AudioPlaybackService::class.java).create()
+            val service = serviceController.get()
+            val binder = service.onBind(
+                Intent("androidx.media3.session.MediaSessionService").setComponent(
+                    ComponentName(app, AudioPlaybackService::class.java),
+                ),
+            )
+            Shadows.shadowOf(app).setComponentNameAndServiceForBindService(
+                ComponentName(app, AudioPlaybackService::class.java),
+                binder,
+            )
+
+            app.playbackStateManager.connect()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            app.playbackStateManager.playAudioQueue(listOf(item1, item2), 0)
+            repeat(5) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                delay(60L)
+            }
+
+            app.favoritesRepository.addFavorite(uri1, MediaType.AUDIO, "Delete Me", "Artist", 1000L)
+            app.historyRepository.recordPlayback(uri1, MediaType.AUDIO, "Delete Me", "Artist", 100L, 1000L)
+            val pid = app.playlistManager.createPlaylist("Cleanup Test")
+            app.playlistManager.addAudioToPlaylist(pid, item1)
+            app.playlistManager.addAudioToPlaylist(pid, item2)
+
+            // 1. Request and cancel -> nothing changes
+            viewModel.requestDeleteAudio(item1)
+            assertNotNull(viewModel.pendingDeleteRequest.value)
+            viewModel.cancelDeletePrompt()
+            assertNull(viewModel.pendingDeleteRequest.value)
+            assertTrue(wav1.exists())
+            assertTrue(app.favoritesRepository.isFavorite(uri1))
+            assertEquals(2, app.playbackStateManager.uiState.value.queue.size)
+
+            // 2. Request and confirm -> file, favorites, playlist item, history, and queue entry are deleted
+            viewModel.requestDeleteAudio(item1)
+            viewModel.confirmDeleteFromDialog()
+            repeat(10) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                delay(70L)
+            }
+
+            assertFalse(wav1.exists())
+            assertTrue(wav2.exists())
+            assertFalse(app.favoritesRepository.isFavorite(uri1))
+            assertNull(app.historyRepository.getHistory(uri1))
+            val pl = app.playlistManager.observePlaylist(pid).first()!!
+            assertEquals(listOf(uri2), pl.orderedItems.map { it.mediaUri })
+            assertEquals(listOf(uri2), app.playbackStateManager.uiState.value.queue.map { it.contentUri })
+
+            app.playbackStateManager.disconnect()
+            serviceController.destroy()
+            wav2.delete()
         }
     }
 

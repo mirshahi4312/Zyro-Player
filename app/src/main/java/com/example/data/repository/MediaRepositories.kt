@@ -140,6 +140,8 @@ class PlaybackHistoryRepository(
     }
 
     suspend fun deleteBookmark(id: Long) = bookmarkDao.deleteBookmark(id)
+
+    suspend fun deleteBookmarksForVideo(videoUri: String) = bookmarkDao.deleteBookmarksForVideo(videoUri)
 }
 
 class PlaylistRepository(private val playlistDao: PlaylistDao) {
@@ -209,6 +211,20 @@ class PlaylistRepository(private val playlistDao: PlaylistDao) {
         playlistDao.updatePlaylistItems(updated)
         playlistDao.touchPlaylist(playlistId)
     }
+
+    suspend fun removeMediaUriFromAllPlaylists(mediaUri: String) {
+        val affectedPlaylistIds = playlistDao.getPlaylistIdsForMediaUri(mediaUri)
+        if (affectedPlaylistIds.isEmpty()) return
+        playlistDao.deleteItemsByMediaUri(mediaUri)
+        affectedPlaylistIds.forEach { playlistId ->
+            val remaining = playlistDao.getItemsForPlaylist(playlistId)
+            if (remaining.isNotEmpty()) {
+                val reindexed = remaining.mapIndexed { index, item -> item.copy(positionIndex = index) }
+                playlistDao.updatePlaylistItems(reindexed)
+            }
+            playlistDao.touchPlaylist(playlistId)
+        }
+    }
 }
 
 class PlaylistManager(
@@ -253,6 +269,9 @@ class PlaylistManager(
     suspend fun filterAccessibleItems(items: List<PlaylistItemEntity>): List<PlaylistItemEntity> {
         return items.filter { mediaStoreRepository.isUriAccessible(it.mediaUri) }
     }
+
+    suspend fun removeMediaFromAllPlaylists(mediaUri: String) =
+        playlistRepository.removeMediaUriFromAllPlaylists(mediaUri)
 }
 
 class VideoRepository(

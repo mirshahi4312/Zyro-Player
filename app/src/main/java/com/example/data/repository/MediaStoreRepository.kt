@@ -1,13 +1,16 @@
 package com.example.data.repository
 
+import android.app.RecoverableSecurityException
 import android.content.ContentUris
 import android.content.Context
+import android.content.IntentSender
 import android.database.Cursor
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.documentfile.provider.DocumentFile
 import com.example.domain.model.AudioItem
@@ -17,6 +20,16 @@ import com.example.util.Formatters
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+
+sealed class MediaDeleteResult {
+    data object Deleted : MediaDeleteResult()
+    data class RequiresConfirmation(
+        val intentSender: IntentSender,
+        val uris: List<String>,
+        val isMediaStoreQFallback: Boolean,
+    ) : MediaDeleteResult()
+    data class Failed(val reason: String) : MediaDeleteResult()
+}
 
 class MediaStoreRepository(private val context: Context) {
 
@@ -291,6 +304,123 @@ class MediaStoreRepository(private val context: Context) {
         }
         runCatching {
             context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
+        }.getOrDefault(false)
+    }
+
+    fun isMediaStoreUri(uriString: String): Boolean {
+        val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return false
+        return uri.scheme == "content" && uri.authority == MediaStore.AUTHORITY
+    }
+
+    suspend fun deleteMediaFile(uriString: String): MediaDeleteResult = withContext(Dispatchers.IO) {
+        if (uriString.startsWith("http://") || uriString.startsWith("https://")) {
+            return@withContext MediaDeleteResult.Failed("Network streams cannot be deleted from storage.")
+        }
+        val uri = runCatching { Uri.parse(uriString) }.getOrNull()
+            ?: return@withContext MediaDeleteResult.Failed("Invalid media URI.")
+
+        if (uri.scheme == "file") {
+            val path = uri.path
+            if (path.isNullOrBlank()) {
+                return@withContext MediaDeleteResult.Failed("Invalid local file path.")
+            }
+            val file = File(path)
+            if (!file.exists()) {
+                return@withContext MediaDeleteResult.Failed("File does not exist.")
+            }
+            val deleted = runCatching { file.delete() }.getOrDefault(false)
+            return@withContext if (deleted && !file.exists()) {
+                MediaDeleteResult.Deleted
+            } else {
+                MediaDeleteResult.Failed("Unable to delete local file.")
+            }
+        }
+
+        if (isMediaStoreUri(uriString)) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                return@withContext runCatching {
+                    val pendingIntent = MediaStore.createDeleteRequest(context.contentResolver, listOf(uri))
+                    MediaDeleteResult.RequiresConfirmation(
+                        intentSender = pendingIntent.intentSender,
+                        uris = listOf(uriString),
+                        isMediaStoreQFallback = false,
+                    )
+                }.getOrElse { err ->
+                    MediaDeleteResult.Failed(err.message ?: "Unable to request MediaStore deletion.")
+                }
+            } else if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+                return@withContext try {
+                    val rows = context.contentResolver.delete(uri, null, null)
+                    if (rows > 0 && !isUriAccessible(uriString)) {
+                        MediaDeleteResult.Deleted
+                    } else {
+                        MediaDeleteResult.Failed("Could not delete media item.")
+                    }
+                } catch (rse: RecoverableSecurityException) {
+                    MediaDeleteResult.RequiresConfirmation(
+                        intentSender = rse.userAction.actionIntent.intentSender,
+                        uris = listOf(uriString),
+                        isMediaStoreQFallback = true,
+                    )
+                } catch (t: Throwable) {
+                    MediaDeleteResult.Failed(t.message ?: "Permission denied while deleting.")
+                }
+            } else {
+                return@withContext try {
+                    val rows = context.contentResolver.delete(uri, null, null)
+                    if (rows > 0 || !isUriAccessible(uriString)) {
+                        MediaDeleteResult.Deleted
+                    } else {
+                        MediaDeleteResult.Failed("Unable to delete media file.")
+                    }
+                } catch (t: Throwable) {
+                    MediaDeleteResult.Failed(t.message ?: "Unable to delete media file.")
+                }
+            }
+        }
+
+        // SAF / DocumentProvider URI
+        val docDeleted = runCatching {
+            DocumentFile.fromSingleUri(context, uri)?.delete() == true
+        }.getOrDefault(false) || runCatching {
+            DocumentsContract.deleteDocument(context.contentResolver, uri)
+        }.getOrDefault(false)
+
+        if (docDeleted && !isUriAccessible(uriString)) {
+            MediaDeleteResult.Deleted
+        } else {
+            MediaDeleteResult.Failed("Storage provider did not allow deleting this file.")
+        }
+    }
+
+    suspend fun requestBatchMediaStoreDelete(uriStrings: List<String>): MediaDeleteResult =
+        withContext(Dispatchers.IO) {
+            if (uriStrings.isEmpty()) return@withContext MediaDeleteResult.Failed("No files selected.")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && uriStrings.all { isMediaStoreUri(it) }) {
+                val uris = uriStrings.mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
+                if (uris.isEmpty()) return@withContext MediaDeleteResult.Failed("No valid media URIs.")
+                return@withContext runCatching {
+                    val pendingIntent = MediaStore.createDeleteRequest(context.contentResolver, uris)
+                    MediaDeleteResult.RequiresConfirmation(
+                        intentSender = pendingIntent.intentSender,
+                        uris = uriStrings,
+                        isMediaStoreQFallback = false,
+                    )
+                }.getOrElse { err ->
+                    MediaDeleteResult.Failed(err.message ?: "Unable to create batch delete request.")
+                }
+            }
+            if (uriStrings.size == 1) {
+                return@withContext deleteMediaFile(uriStrings.first())
+            }
+            MediaDeleteResult.Failed("Batch system delete requires individual confirmation.")
+        }
+
+    suspend fun finishQDeleteAfterAuthorization(uriString: String): Boolean = withContext(Dispatchers.IO) {
+        val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return@withContext false
+        runCatching {
+            val rows = context.contentResolver.delete(uri, null, null)
+            rows > 0 && !isUriAccessible(uriString)
         }.getOrDefault(false)
     }
 

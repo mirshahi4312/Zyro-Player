@@ -4,12 +4,14 @@ import android.content.ComponentName
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
+import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
 import com.example.data.local.db.SavedQueueDao
 import com.example.data.local.db.SavedQueueEntity
@@ -47,6 +49,8 @@ data class AudioPlaybackUiState(
     val shuffleEnabled: Boolean = false,
     val repeatMode: Int = Player.REPEAT_MODE_OFF,
     val sleepTimerRemainingMs: Long? = null,
+    val sleepTimerDurationMs: Long = 0L,
+    val sleepTimerCompleted: Boolean = false,
     val errorMessage: String? = null,
     val lyricsText: String? = null,
     val lyricsSourceLabel: String? = null,
@@ -65,10 +69,12 @@ class PlaybackStateManager(
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
     private var progressJob: Job? = null
-    private var sleepTimerJob: Job? = null
+    private var sleepDisplayTickerJob: Job? = null
+    private var sleepElapsedDeadlineMs: Long = 0L
     private var playQueueJob: Job? = null
     private var persistQueueJob: Job? = null
     private var pendingAction: ((MediaController) -> Unit)? = null
+    private var pendingSleepCommand: Pair<String, Bundle>? = null
     private var cachedQueue: List<AudioItem> = emptyList()
 
     private val _uiState = MutableStateFlow(AudioPlaybackUiState())
@@ -84,8 +90,13 @@ class PlaybackStateManager(
         val sessionToken = SessionToken(context, ComponentName(context, AudioPlaybackService::class.java))
         val future = MediaController.Builder(context, sessionToken)
             .setListener(object : MediaController.Listener {
+                override fun onExtrasChanged(controller: MediaController, extras: Bundle) {
+                    applySleepTimerExtras(extras)
+                }
+
                 override fun onDisconnected(controller: MediaController) {
                     progressJob?.cancel()
+                    sleepDisplayTickerJob?.cancel()
                     this@PlaybackStateManager.controller = null
                     this@PlaybackStateManager.controllerFuture = null
                 }
@@ -101,6 +112,7 @@ class PlaybackStateManager(
                     controller = null
                     val pending = pendingAction
                     pendingAction = null
+                    pendingSleepCommand = null
                     if (pending != null) {
                         _uiState.update {
                             it.copy(
@@ -114,9 +126,14 @@ class PlaybackStateManager(
                 controller = mc
                 attachControllerListeners(mc)
                 syncFromController(mc, rebuildQueue = true)
+                applySleepTimerExtras(mc.sessionExtras)
                 pendingAction?.let { action ->
                     pendingAction = null
                     action(mc)
+                }
+                pendingSleepCommand?.let { (cmd, args) ->
+                    pendingSleepCommand = null
+                    mc.sendCustomCommand(SessionCommand(cmd, Bundle.EMPTY), args)
                 }
             },
             ContextCompat.getMainExecutor(context),
@@ -125,6 +142,7 @@ class PlaybackStateManager(
 
     fun disconnect() {
         progressJob?.cancel()
+        sleepDisplayTickerJob?.cancel()
         controllerFuture?.let { MediaController.releaseFuture(it) }
         controllerFuture = null
         controller = null
@@ -487,29 +505,184 @@ class PlaybackStateManager(
     }
 
     fun startSleepTimer(minutes: Int) {
-        sleepTimerJob?.cancel()
-        if (minutes <= 0) {
-            _uiState.update { it.copy(sleepTimerRemainingMs = null) }
+        startSleepTimerDuration(minutes * 60_000L)
+    }
+
+    fun startSleepTimerDuration(durationMs: Long) {
+        if (durationMs <= 0L) {
+            cancelSleepTimer()
             return
         }
-        val endTime = System.currentTimeMillis() + minutes * 60_000L
-        sleepTimerJob = scope.launch {
-            while (isActive) {
-                val remaining = (endTime - System.currentTimeMillis()).coerceAtLeast(0L)
-                _uiState.update { it.copy(sleepTimerRemainingMs = remaining) }
-                if (remaining == 0L) {
-                    controller?.pause()
-                    _uiState.update { it.copy(sleepTimerRemainingMs = null) }
-                    break
-                }
-                delay(1000L)
+        val args = Bundle().apply {
+            putLong(AudioPlaybackService.EXTRA_SLEEP_DURATION_MS, durationMs)
+        }
+        sendSleepCommand(AudioPlaybackService.CMD_START_SLEEP_TIMER, args)
+        sleepElapsedDeadlineMs = SystemClock.elapsedRealtime() + durationMs
+        _uiState.update {
+            it.copy(
+                sleepTimerRemainingMs = durationMs,
+                sleepTimerDurationMs = durationMs,
+                sleepTimerCompleted = false,
+            )
+        }
+        startSleepDisplayTicker()
+    }
+
+    fun resetSleepTimer() {
+        val dur = _uiState.value.sleepTimerDurationMs
+        if (dur > 0L) {
+            sendSleepCommand(AudioPlaybackService.CMD_RESET_SLEEP_TIMER, Bundle.EMPTY)
+            sleepElapsedDeadlineMs = SystemClock.elapsedRealtime() + dur
+            _uiState.update {
+                it.copy(
+                    sleepTimerRemainingMs = dur,
+                    sleepTimerCompleted = false,
+                )
             }
+            startSleepDisplayTicker()
         }
     }
 
     fun cancelSleepTimer() {
-        sleepTimerJob?.cancel()
-        _uiState.update { it.copy(sleepTimerRemainingMs = null) }
+        sendSleepCommand(AudioPlaybackService.CMD_CANCEL_SLEEP_TIMER, Bundle.EMPTY)
+        sleepDisplayTickerJob?.cancel()
+        sleepElapsedDeadlineMs = 0L
+        _uiState.update {
+            it.copy(
+                sleepTimerRemainingMs = null,
+                sleepTimerCompleted = false,
+            )
+        }
+    }
+
+    fun dismissSleepTimerCompleted() {
+        sendSleepCommand(AudioPlaybackService.CMD_DISMISS_SLEEP_COMPLETED, Bundle.EMPTY)
+        _uiState.update { it.copy(sleepTimerCompleted = false) }
+    }
+
+    private fun sendSleepCommand(action: String, args: Bundle) {
+        val mc = controller
+        if (mc != null) {
+            mc.sendCustomCommand(SessionCommand(action, Bundle.EMPTY), args)
+        } else {
+            pendingSleepCommand = action to args
+            connect()
+        }
+    }
+
+    private fun applySleepTimerExtras(extras: Bundle) {
+        val active = extras.getBoolean(AudioPlaybackService.EXTRA_SLEEP_ACTIVE, false)
+        val remaining = extras.getLong(AudioPlaybackService.EXTRA_SLEEP_REMAINING_MS, 0L)
+        val duration = extras.getLong(AudioPlaybackService.EXTRA_SLEEP_DURATION_MS, 0L)
+        val deadline = extras.getLong(AudioPlaybackService.EXTRA_SLEEP_ELAPSED_DEADLINE_MS, 0L)
+        val completed = extras.getBoolean(AudioPlaybackService.EXTRA_SLEEP_COMPLETED, false)
+
+        if (active && deadline > SystemClock.elapsedRealtime()) {
+            sleepElapsedDeadlineMs = deadline
+            val exactRem = (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+            _uiState.update {
+                it.copy(
+                    sleepTimerRemainingMs = exactRem.takeIf { r -> r > 0L } ?: remaining,
+                    sleepTimerDurationMs = if (duration > 0L) duration else it.sleepTimerDurationMs,
+                    sleepTimerCompleted = false,
+                )
+            }
+            startSleepDisplayTicker()
+        } else {
+            sleepDisplayTickerJob?.cancel()
+            sleepElapsedDeadlineMs = 0L
+            _uiState.update {
+                it.copy(
+                    sleepTimerRemainingMs = null,
+                    sleepTimerDurationMs = if (duration > 0L) duration else it.sleepTimerDurationMs,
+                    sleepTimerCompleted = completed,
+                )
+            }
+        }
+    }
+
+    private fun startSleepDisplayTicker() {
+        sleepDisplayTickerJob?.cancel()
+        sleepDisplayTickerJob = scope.launch {
+            while (isActive) {
+                val deadline = sleepElapsedDeadlineMs
+                if (deadline <= 0L) {
+                    _uiState.update { it.copy(sleepTimerRemainingMs = null) }
+                    break
+                }
+                val rem = (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+                if (rem == 0L) {
+                    _uiState.update { it.copy(sleepTimerRemainingMs = null) }
+                    break
+                }
+                _uiState.update { it.copy(sleepTimerRemainingMs = rem) }
+                delay(500L)
+            }
+        }
+    }
+
+    suspend fun onMediaDeleted(deletedUris: Set<String>) {
+        if (deletedUris.isEmpty()) return
+        withContext(Dispatchers.IO) {
+            deletedUris.forEach { savedQueueDao.deleteByMediaUri(it) }
+        }
+        val mc = controller
+        if (mc != null && mc.mediaItemCount > 0) {
+            val currentIdx = mc.currentMediaItemIndex
+            val currentUri = mc.currentMediaItem?.mediaId
+            val currentDeleted = currentUri != null && deletedUris.contains(currentUri)
+            val wasPlaying = mc.isPlaying
+
+            if (currentDeleted) {
+                mc.pause()
+            }
+            for (i in mc.mediaItemCount - 1 downTo 0) {
+                val uri = mc.getMediaItemAt(i).mediaId
+                if (deletedUris.contains(uri)) {
+                    mc.removeMediaItem(i)
+                }
+            }
+            if (mc.mediaItemCount == 0) {
+                mc.stop()
+                mc.clearMediaItems()
+                cachedQueue = emptyList()
+                _progressState.value = AudioProgressState()
+                _uiState.update {
+                    it.copy(
+                        queue = emptyList(),
+                        currentIndex = -1,
+                        currentItem = null,
+                        isPlaying = false,
+                        isBuffering = false,
+                    )
+                }
+                withContext(Dispatchers.IO) {
+                    savedQueueDao.clearSavedQueue()
+                    settingsRepository.saveQueueState(0, 0L)
+                }
+            } else {
+                if (currentDeleted) {
+                    val safeNext = currentIdx.coerceIn(0, mc.mediaItemCount - 1)
+                    mc.seekToDefaultPosition(safeNext)
+                    mc.prepare()
+                    if (wasPlaying) mc.play()
+                }
+                syncFromController(mc, rebuildQueue = true)
+                persistCurrentControllerQueue(mc)
+            }
+        } else {
+            val filtered = cachedQueue.filterNot { deletedUris.contains(it.contentUri) }
+            cachedQueue = filtered
+            _uiState.update { prev ->
+                val curRemoved = prev.currentItem?.contentUri?.let { deletedUris.contains(it) } == true
+                prev.copy(
+                    queue = filtered,
+                    currentIndex = if (curRemoved) -1 else prev.currentIndex,
+                    currentItem = if (curRemoved) null else prev.currentItem,
+                    isPlaying = if (curRemoved) false else prev.isPlaying,
+                )
+            }
+        }
     }
 
     fun setEqualizerEnabled(enabled: Boolean) = equalizerController.setEnabled(enabled)

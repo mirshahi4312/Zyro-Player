@@ -65,6 +65,12 @@ interface PlaylistDao {
     @Query("SELECT * FROM playlist_items WHERE playlistId = :playlistId ORDER BY positionIndex ASC")
     suspend fun getItemsForPlaylist(playlistId: Long): List<PlaylistItemEntity>
 
+    @Query("SELECT DISTINCT playlistId FROM playlist_items WHERE mediaUri = :mediaUri")
+    suspend fun getPlaylistIdsForMediaUri(mediaUri: String): List<Long>
+
+    @Query("DELETE FROM playlist_items WHERE mediaUri = :mediaUri")
+    suspend fun deleteItemsByMediaUri(mediaUri: String)
+
     @Update
     suspend fun updatePlaylistItems(items: List<PlaylistItemEntity>)
 }
@@ -124,6 +130,9 @@ interface VideoBookmarkDao {
 
     @Query("DELETE FROM video_bookmarks WHERE id = :id")
     suspend fun deleteBookmark(id: Long)
+
+    @Query("DELETE FROM video_bookmarks WHERE videoUri = :videoUri")
+    suspend fun deleteBookmarksForVideo(videoUri: String)
 }
 
 @Dao
@@ -163,6 +172,9 @@ interface SavedQueueDao {
 
     @Query("DELETE FROM saved_audio_queue")
     suspend fun clearSavedQueue()
+
+    @Query("DELETE FROM saved_audio_queue WHERE mediaUri = :mediaUri")
+    suspend fun deleteByMediaUri(mediaUri: String)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertQueue(items: List<SavedQueueEntity>)

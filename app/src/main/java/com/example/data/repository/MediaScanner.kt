@@ -197,4 +197,10 @@ class MediaScanner(
         safFolderDao.deleteSafFolder(treeUri)
         rescanLibraryInternal()
     }
+
+    fun removeUrisImmediately(uris: Set<String>) {
+        if (uris.isEmpty()) return
+        _videos.value = _videos.value.filterNot { uris.contains(it.contentUri) }
+        _audioTracks.value = _audioTracks.value.filterNot { uris.contains(it.contentUri) }
+    }
 }

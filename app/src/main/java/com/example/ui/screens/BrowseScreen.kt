@@ -130,7 +130,7 @@ fun BrowseScreen(
     }
 
     val activeFolder = folderStack.lastOrNull()
-    LaunchedEffect(activeFolder) {
+    LaunchedEffect(activeFolder, videos, audios) {
         currentEntries = if (activeFolder != null) {
             viewModel.listSafDirectory(activeFolder.first)
         } else {
@@ -256,6 +256,9 @@ fun BrowseScreen(
                             onToggleFavorite = {
                                 val type = if (entry.mimeType.startsWith("audio/")) MediaType.AUDIO else MediaType.VIDEO
                                 viewModel.toggleFavoriteGeneric(entry.uri, type, entry.name.substringBeforeLast('.'), "SAF Folder", 0L)
+                            },
+                            onDelete = {
+                                viewModel.requestDeleteSafFile(entry.uri, entry.name, entry.mimeType)
                             },
                         )
                     }
@@ -649,6 +652,7 @@ private fun SafEntryRow(
     onInfo: () -> Unit,
     onAddToPlaylist: () -> Unit,
     onToggleFavorite: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
 
@@ -712,6 +716,11 @@ private fun SafEntryRow(
                             text = { Text("Share") },
                             leadingIcon = { Icon(Icons.Rounded.Share, null) },
                             onClick = { expanded = false; onShare() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+                            leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error) },
+                            onClick = { expanded = false; onDelete() },
                         )
                     }
                 }

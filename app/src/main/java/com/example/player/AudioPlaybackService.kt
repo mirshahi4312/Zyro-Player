@@ -4,6 +4,7 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -16,6 +17,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
 import com.example.MainActivity
 import com.example.R
 import com.example.ZyroApplication
@@ -34,6 +37,29 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+object SleepTimerLogic {
+    fun customDurationMs(hours: Int, minutes: Int): Long {
+        val h = hours.coerceIn(0, 24).toLong()
+        val m = minutes.coerceIn(0, 59).toLong()
+        return (h * 60L + m) * 60_000L
+    }
+
+    /**
+     * Resolves remaining milliseconds from a persisted wall-clock deadline while guarding against
+     * backward device clock jumps or stale expired entries.
+     */
+    fun resolveRestoredRemainingMs(
+        wallDeadlineMs: Long,
+        configuredDurationMs: Long,
+        nowWallMs: Long,
+    ): Long {
+        if (wallDeadlineMs <= 0L || configuredDurationMs <= 0L) return 0L
+        val rawRemaining = wallDeadlineMs - nowWallMs
+        if (rawRemaining <= 0L) return 0L
+        return rawRemaining.coerceAtMost(configuredDurationMs)
+    }
+}
+
 @OptIn(UnstableApi::class)
 class AudioPlaybackService : MediaSessionService() {
 
@@ -41,6 +67,10 @@ class AudioPlaybackService : MediaSessionService() {
     private var exoPlayer: ExoPlayer? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var positionSaveJob: Job? = null
+    private var sleepTimerJob: Job? = null
+    private var sleepElapsedDeadlineMs: Long = 0L
+    private var sleepConfiguredDurationMs: Long = 0L
+    private var sleepCompleted: Boolean = false
     private var consecutiveErrors = 0
     private var lastTransitionReason = Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED
 
@@ -78,12 +108,14 @@ class AudioPlaybackService : MediaSessionService() {
                     consecutiveErrors = 0
                     app.equalizerController.attachToAudioSession(player.audioSessionId)
                 }
+                checkSleepTimerExpiryNow()
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (isPlaying) {
                     consecutiveErrors = 0
                     startPositionSaver(app, player)
+                    checkSleepTimerExpiryNow()
                 } else {
                     stopPositionSaver(app, player)
                 }
@@ -151,6 +183,7 @@ class AudioPlaybackService : MediaSessionService() {
 
         serviceScope.launch {
             restoreSavedQueueIfEmpty(app, player)
+            restoreSavedSleepTimer(app)
         }
     }
 
@@ -224,6 +257,7 @@ class AudioPlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         positionSaveJob?.cancel()
+        sleepTimerJob?.cancel()
         val app = application as ZyroApplication
         exoPlayer?.let { saveActivePosition(app, it) }
         app.equalizerController.release()
@@ -237,9 +271,176 @@ class AudioPlaybackService : MediaSessionService() {
         super.onDestroy()
     }
 
+    private suspend fun restoreSavedSleepTimer(app: ZyroApplication) {
+        val settings = app.settingsRepository.settingsFlow.first()
+        val wallDeadline = settings.sleepTimerWallDeadlineMs
+        val configuredDur = settings.sleepTimerDurationMs
+        if (wallDeadline <= 0L || configuredDur <= 0L) return
+
+        val remaining = SleepTimerLogic.resolveRestoredRemainingMs(
+            wallDeadlineMs = wallDeadline,
+            configuredDurationMs = configuredDur,
+            nowWallMs = System.currentTimeMillis(),
+        )
+        if (remaining > 0L) {
+            startSleepTimerInternal(
+                app = app,
+                countdownMs = remaining,
+                configuredDurationMs = configuredDur,
+                persistNewDeadline = false,
+            )
+        } else {
+            withContext(Dispatchers.IO) {
+                app.settingsRepository.clearSleepTimer()
+            }
+            exoPlayer?.let { p ->
+                p.playWhenReady = false
+                p.pause()
+            }
+            sleepElapsedDeadlineMs = 0L
+            sleepConfiguredDurationMs = 0L
+            sleepCompleted = false
+            publishSleepTimerExtras()
+        }
+    }
+
+    private fun startSleepTimerInternal(
+        app: ZyroApplication,
+        countdownMs: Long,
+        configuredDurationMs: Long = countdownMs,
+        persistNewDeadline: Boolean = true,
+    ) {
+        sleepTimerJob?.cancel()
+        if (countdownMs <= 0L) {
+            cancelSleepTimerInternal(app)
+            return
+        }
+
+        val nowElapsed = SystemClock.elapsedRealtime()
+        sleepElapsedDeadlineMs = nowElapsed + countdownMs
+        sleepConfiguredDurationMs = configuredDurationMs.coerceAtLeast(countdownMs)
+        sleepCompleted = false
+
+        if (persistNewDeadline) {
+            val wallDeadline = System.currentTimeMillis() + countdownMs
+            serviceScope.launch(Dispatchers.IO) {
+                app.settingsRepository.saveSleepTimer(wallDeadline, sleepConfiguredDurationMs)
+            }
+        }
+
+        publishSleepTimerExtras()
+        sleepTimerJob = serviceScope.launch {
+            while (isActive) {
+                val rem = (sleepElapsedDeadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+                if (rem <= 0L) {
+                    triggerSleepTimerExpiry(app)
+                    break
+                }
+                publishSleepTimerExtras()
+                delay(rem.coerceAtMost(1000L))
+            }
+        }
+    }
+
+    private fun checkSleepTimerExpiryNow() {
+        val deadline = sleepElapsedDeadlineMs
+        if (deadline > 0L && SystemClock.elapsedRealtime() >= deadline) {
+            triggerSleepTimerExpiry(application as ZyroApplication)
+        }
+    }
+
+    private fun triggerSleepTimerExpiry(app: ZyroApplication) {
+        sleepTimerJob?.cancel()
+        sleepElapsedDeadlineMs = 0L
+        sleepCompleted = true
+        exoPlayer?.let { p ->
+            p.playWhenReady = false
+            p.pause()
+        }
+        serviceScope.launch(Dispatchers.IO) {
+            app.settingsRepository.clearSleepTimer()
+        }
+        publishSleepTimerExtras()
+    }
+
+    private fun cancelSleepTimerInternal(app: ZyroApplication) {
+        sleepTimerJob?.cancel()
+        sleepElapsedDeadlineMs = 0L
+        sleepCompleted = false
+        serviceScope.launch(Dispatchers.IO) {
+            app.settingsRepository.clearSleepTimer()
+        }
+        publishSleepTimerExtras()
+    }
+
+    private fun buildSleepTimerExtras(): Bundle {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val active = sleepElapsedDeadlineMs > nowElapsed
+        val remaining = if (active) (sleepElapsedDeadlineMs - nowElapsed).coerceAtLeast(0L) else 0L
+        return Bundle().apply {
+            putBoolean(EXTRA_SLEEP_ACTIVE, active)
+            putLong(EXTRA_SLEEP_REMAINING_MS, remaining)
+            putLong(EXTRA_SLEEP_DURATION_MS, sleepConfiguredDurationMs)
+            putLong(EXTRA_SLEEP_ELAPSED_DEADLINE_MS, if (active) sleepElapsedDeadlineMs else 0L)
+            putBoolean(EXTRA_SLEEP_COMPLETED, sleepCompleted)
+        }
+    }
+
+    private fun publishSleepTimerExtras() {
+        mediaSession?.setSessionExtras(buildSleepTimerExtras())
+    }
+
     private inner class ZyroSessionCallback(
         private val app: ZyroApplication,
     ) : MediaSession.Callback {
+
+        override fun onConnect(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+        ): MediaSession.ConnectionResult {
+            val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
+                .add(SessionCommand(CMD_START_SLEEP_TIMER, Bundle.EMPTY))
+                .add(SessionCommand(CMD_CANCEL_SLEEP_TIMER, Bundle.EMPTY))
+                .add(SessionCommand(CMD_RESET_SLEEP_TIMER, Bundle.EMPTY))
+                .add(SessionCommand(CMD_DISMISS_SLEEP_COMPLETED, Bundle.EMPTY))
+                .build()
+            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                .setAvailableSessionCommands(sessionCommands)
+                .build()
+        }
+
+        override fun onPostConnect(session: MediaSession, controller: MediaSession.ControllerInfo) {
+            session.setSessionExtras(controller, buildSleepTimerExtras())
+        }
+
+        override fun onCustomCommand(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            customCommand: SessionCommand,
+            args: Bundle,
+        ): ListenableFuture<SessionResult> {
+            when (customCommand.customAction) {
+                CMD_START_SLEEP_TIMER -> {
+                    val durationMs = args.getLong(EXTRA_SLEEP_DURATION_MS, 0L)
+                    startSleepTimerInternal(app, durationMs)
+                }
+                CMD_CANCEL_SLEEP_TIMER -> {
+                    cancelSleepTimerInternal(app)
+                }
+                CMD_RESET_SLEEP_TIMER -> {
+                    if (sleepConfiguredDurationMs > 0L) {
+                        startSleepTimerInternal(app, sleepConfiguredDurationMs)
+                    }
+                }
+                CMD_DISMISS_SLEEP_COMPLETED -> {
+                    sleepCompleted = false
+                    publishSleepTimerExtras()
+                }
+            }
+            return SettableFuture.create<SessionResult>().apply {
+                set(SessionResult(SessionResult.RESULT_SUCCESS))
+            }
+        }
 
         override fun onPlaybackResumption(
             mediaSession: MediaSession,
@@ -269,6 +470,16 @@ class AudioPlaybackService : MediaSessionService() {
 
     companion object {
         const val EXTRA_OPEN_AUDIO_PLAYER = "extra_open_audio_player"
+        const val CMD_START_SLEEP_TIMER = "com.zyroplayer.CMD_START_SLEEP_TIMER"
+        const val CMD_CANCEL_SLEEP_TIMER = "com.zyroplayer.CMD_CANCEL_SLEEP_TIMER"
+        const val CMD_RESET_SLEEP_TIMER = "com.zyroplayer.CMD_RESET_SLEEP_TIMER"
+        const val CMD_DISMISS_SLEEP_COMPLETED = "com.zyroplayer.CMD_DISMISS_SLEEP_COMPLETED"
+
+        const val EXTRA_SLEEP_ACTIVE = "extra_sleep_active"
+        const val EXTRA_SLEEP_REMAINING_MS = "extra_sleep_remaining_ms"
+        const val EXTRA_SLEEP_DURATION_MS = "extra_sleep_duration_ms"
+        const val EXTRA_SLEEP_ELAPSED_DEADLINE_MS = "extra_sleep_elapsed_deadline_ms"
+        const val EXTRA_SLEEP_COMPLETED = "extra_sleep_completed"
 
         fun SavedQueueEntity.toMediaItem(): MediaItem {
             val metadata = MediaMetadata.Builder()

@@ -32,6 +32,7 @@ import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
@@ -75,6 +76,8 @@ import com.example.domain.model.VideoItem
 import com.example.domain.model.VideoLibraryTab
 import com.example.ui.components.AddToPlaylistDialog
 import com.example.ui.components.EmptyMediaState
+import com.example.ui.components.MediaContextAction
+import com.example.ui.components.MediaContextActionDialog
 import com.example.ui.components.PermissionAccessBanner
 import com.example.ui.components.SortPickerDialog
 import com.example.ui.components.VideoThumbnailView
@@ -106,6 +109,7 @@ fun VideoScreen(
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var showSortDialog by remember { mutableStateOf(false) }
     var playlistTargetVideos by remember { mutableStateOf<List<VideoItem>?>(null) }
+    var contextTargetVideo by remember { mutableStateOf<Pair<Int, VideoItem>?>(null) }
 
     val selectedUris = remember { mutableStateListOf<String>() }
     val isSelectionMode = selectedUris.isNotEmpty()
@@ -218,6 +222,21 @@ fun VideoScreen(
                         },
                     ) {
                         Icon(Icons.Rounded.DeleteSweep, contentDescription = "Remove from history")
+                    }
+                    IconButton(
+                        onClick = {
+                            if (chosen.isNotEmpty()) {
+                                viewModel.requestDeleteMultipleVideos(chosen)
+                                selectedUris.clear()
+                            }
+                        },
+                        modifier = Modifier.testTag("video_multi_delete_button"),
+                    ) {
+                        Icon(
+                            Icons.Rounded.DeleteOutline,
+                            contentDescription = "Delete selected files",
+                            tint = MaterialTheme.colorScheme.error,
+                        )
                     }
                 }
             }
@@ -410,13 +429,18 @@ fun VideoScreen(
                             }
                         },
                         onLongClick = {
-                            if (!isSelected) selectedUris.add(video.contentUri) else selectedUris.remove(video.contentUri)
+                            if (isSelectionMode) {
+                                if (!isSelected) selectedUris.add(video.contentUri) else selectedUris.remove(video.contentUri)
+                            } else {
+                                contextTargetVideo = idx to video
+                            }
                         },
                         onToggleFavorite = { viewModel.toggleFavoriteVideo(video) },
                         onAddToPlaylist = { playlistTargetVideos = listOf(video) },
                         onShare = { Formatters.shareMediaUri(context, video.contentUri, video.mimeType, video.title) },
                         onViewInfo = { viewModel.loadTechnicalInfoForVideo(video) },
                         onRemoveHistory = { viewModel.removeFromHistory(video.contentUri) },
+                        onDelete = { viewModel.requestDeleteVideo(video) },
                     )
                 }
             }
@@ -443,13 +467,18 @@ fun VideoScreen(
                             }
                         },
                         onLongClick = {
-                            if (!isSelected) selectedUris.add(video.contentUri) else selectedUris.remove(video.contentUri)
+                            if (isSelectionMode) {
+                                if (!isSelected) selectedUris.add(video.contentUri) else selectedUris.remove(video.contentUri)
+                            } else {
+                                contextTargetVideo = idx to video
+                            }
                         },
                         onToggleFavorite = { viewModel.toggleFavoriteVideo(video) },
                         onAddToPlaylist = { playlistTargetVideos = listOf(video) },
                         onShare = { Formatters.shareMediaUri(context, video.contentUri, video.mimeType, video.title) },
                         onViewInfo = { viewModel.loadTechnicalInfoForVideo(video) },
                         onRemoveHistory = { viewModel.removeFromHistory(video.contentUri) },
+                        onDelete = { viewModel.requestDeleteVideo(video) },
                     )
                 }
             }
@@ -483,6 +512,45 @@ fun VideoScreen(
             onDismiss = { playlistTargetVideos = null },
         )
     }
+
+    contextTargetVideo?.let { (idx, video) ->
+        val isFav = favoriteUris.contains(video.contentUri)
+        MediaContextActionDialog(
+            title = video.title,
+            subtitle = "${video.folderName} · ${Formatters.formatFileSize(video.sizeBytes)}",
+            actions = listOf(
+                MediaContextAction("Play", Icons.Rounded.PlayArrow) {
+                    viewModel.playVideoList(displayedVideos, idx)
+                    onOpenVideoPlayer()
+                },
+                MediaContextAction(
+                    if (isFav) "Remove Favorite" else "Add to Favorites",
+                    if (isFav) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                ) { viewModel.toggleFavoriteVideo(video) },
+                MediaContextAction("Add to Playlist", Icons.Rounded.PlaylistAdd) {
+                    playlistTargetVideos = listOf(video)
+                },
+                MediaContextAction("Share", Icons.Rounded.Share) {
+                    Formatters.shareMediaUri(context, video.contentUri, video.mimeType, video.title)
+                },
+                MediaContextAction("Information", Icons.Rounded.Info) {
+                    viewModel.loadTechnicalInfoForVideo(video)
+                },
+                MediaContextAction("Select Multiple", Icons.Rounded.CheckCircle) {
+                    if (!selectedUris.contains(video.contentUri)) {
+                        selectedUris.add(video.contentUri)
+                    }
+                },
+                MediaContextAction(
+                    label = "Delete",
+                    icon = Icons.Rounded.DeleteOutline,
+                    isDestructive = true,
+                    testTag = "video_context_delete",
+                ) { viewModel.requestDeleteVideo(video) },
+            ),
+            onDismiss = { contextTargetVideo = null },
+        )
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -499,6 +567,7 @@ private fun VideoGridCard(
     onShare: () -> Unit,
     onViewInfo: () -> Unit,
     onRemoveHistory: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     val progress = if (video.durationMs > 0L && lastPositionMs > 3000L) {
@@ -614,6 +683,7 @@ private fun VideoGridCard(
                         onShare = onShare,
                         onViewInfo = onViewInfo,
                         onRemoveHistory = onRemoveHistory,
+                        onDelete = onDelete,
                     )
                 }
             }
@@ -635,6 +705,7 @@ private fun VideoListRow(
     onShare: () -> Unit,
     onViewInfo: () -> Unit,
     onRemoveHistory: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
 
@@ -725,6 +796,7 @@ private fun VideoListRow(
                     onShare = onShare,
                     onViewInfo = onViewInfo,
                     onRemoveHistory = onRemoveHistory,
+                    onDelete = onDelete,
                 )
             }
         }
@@ -742,6 +814,7 @@ private fun VideoItemActionMenu(
     onShare: () -> Unit,
     onViewInfo: () -> Unit,
     onRemoveHistory: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
         DropdownMenuItem(
@@ -765,7 +838,7 @@ private fun VideoItemActionMenu(
             onClick = { onDismiss(); onShare() },
         )
         DropdownMenuItem(
-            text = { Text("Media Info") },
+            text = { Text("Information") },
             leadingIcon = { Icon(Icons.Rounded.Info, null) },
             onClick = { onDismiss(); onViewInfo() },
         )
@@ -773,6 +846,12 @@ private fun VideoItemActionMenu(
             text = { Text("Remove from History") },
             leadingIcon = { Icon(Icons.Rounded.DeleteSweep, null) },
             onClick = { onDismiss(); onRemoveHistory() },
+        )
+        DropdownMenuItem(
+            text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+            leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error) },
+            onClick = { onDismiss(); onDelete() },
+            modifier = Modifier.testTag("video_menu_delete"),
         )
     }
 }

@@ -2,6 +2,7 @@ package com.example.ui.viewmodel
 
 import android.app.Application
 import android.content.Intent
+import android.content.IntentSender
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
@@ -12,6 +13,7 @@ import com.example.data.local.db.PlaybackHistoryEntity
 import com.example.data.local.db.PlaylistWithItems
 import com.example.data.local.db.SafFolderEntity
 import com.example.data.preferences.UserSettings
+import com.example.data.repository.MediaDeleteResult
 import com.example.domain.model.AudioItem
 import com.example.domain.model.MediaFolderGroup
 import com.example.domain.model.MediaSortField
@@ -42,6 +44,26 @@ data class SafFileEntry(
     val mimeType: String,
     val sizeBytes: Long,
     val lastModified: Long,
+)
+
+data class PendingDeleteMediaItem(
+    val uri: String,
+    val fileName: String,
+    val title: String,
+    val mimeType: String,
+    val isVideo: Boolean,
+)
+
+data class PendingDeleteRequest(
+    val items: List<PendingDeleteMediaItem>,
+)
+
+data class PendingSystemDeleteConfirmation(
+    val intentSender: IntentSender,
+    val pendingUris: List<String>,
+    val remainingUrisAfterThis: List<String> = emptyList(),
+    val alreadyDeletedUris: List<String> = emptyList(),
+    val isMediaStoreQFallback: Boolean,
 )
 
 class ZyroViewModel(application: Application) : AndroidViewModel(application) {
@@ -110,6 +132,16 @@ class ZyroViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _statusFeedback = MutableStateFlow<String?>(null)
     val statusFeedback: StateFlow<String?> = _statusFeedback.asStateFlow()
+
+    private val _pendingDeleteRequest = MutableStateFlow<PendingDeleteRequest?>(null)
+    val pendingDeleteRequest: StateFlow<PendingDeleteRequest?> = _pendingDeleteRequest.asStateFlow()
+
+    private val _pendingSystemDeleteConfirmation = MutableStateFlow<PendingSystemDeleteConfirmation?>(null)
+    val pendingSystemDeleteConfirmation: StateFlow<PendingSystemDeleteConfirmation?> =
+        _pendingSystemDeleteConfirmation.asStateFlow()
+
+    private val _isDeletingMedia = MutableStateFlow(false)
+    val isDeletingMedia: StateFlow<Boolean> = _isDeletingMedia.asStateFlow()
 
     fun clearStatusFeedback() {
         _statusFeedback.value = null
@@ -205,6 +237,213 @@ class ZyroViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun requestDeleteVideo(video: VideoItem) {
+        _pendingDeleteRequest.value = PendingDeleteRequest(
+            items = listOf(
+                PendingDeleteMediaItem(
+                    uri = video.contentUri,
+                    fileName = video.fileName.ifBlank { video.title },
+                    title = video.title,
+                    mimeType = video.mimeType,
+                    isVideo = true,
+                ),
+            ),
+        )
+    }
+
+    fun requestDeleteMultipleVideos(videos: List<VideoItem>) {
+        if (videos.isEmpty()) return
+        _pendingDeleteRequest.value = PendingDeleteRequest(
+            items = videos.map { video ->
+                PendingDeleteMediaItem(
+                    uri = video.contentUri,
+                    fileName = video.fileName.ifBlank { video.title },
+                    title = video.title,
+                    mimeType = video.mimeType,
+                    isVideo = true,
+                )
+            },
+        )
+    }
+
+    fun requestDeleteAudio(audio: AudioItem) {
+        _pendingDeleteRequest.value = PendingDeleteRequest(
+            items = listOf(
+                PendingDeleteMediaItem(
+                    uri = audio.contentUri,
+                    fileName = audio.fileName.ifBlank { audio.title },
+                    title = audio.title,
+                    mimeType = audio.mimeType,
+                    isVideo = false,
+                ),
+            ),
+        )
+    }
+
+    fun requestDeleteSafFile(uri: String, fileName: String, mimeType: String) {
+        _pendingDeleteRequest.value = PendingDeleteRequest(
+            items = listOf(
+                PendingDeleteMediaItem(
+                    uri = uri,
+                    fileName = fileName,
+                    title = fileName.substringBeforeLast('.'),
+                    mimeType = mimeType,
+                    isVideo = !mimeType.startsWith("audio/"),
+                ),
+            ),
+        )
+    }
+
+    fun cancelDeletePrompt() {
+        _pendingDeleteRequest.value = null
+    }
+
+    fun confirmDeleteFromDialog() {
+        val request = _pendingDeleteRequest.value ?: return
+        _pendingDeleteRequest.value = null
+        if (request.items.isEmpty()) return
+
+        viewModelScope.launch {
+            _isDeletingMedia.value = true
+            try {
+                executeDeleteBatch(request.items.map { it.uri })
+            } finally {
+                _isDeletingMedia.value = false
+            }
+        }
+    }
+
+    private suspend fun executeDeleteBatch(uris: List<String>, alreadyDeleted: List<String> = emptyList()) {
+        val deletedSoFar = alreadyDeleted.toMutableList()
+        val deferredMediaStoreUris = mutableListOf<String>()
+        var lastFailure: String? = null
+
+        for (uri in uris) {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R &&
+                mediaStoreRepository.isMediaStoreUri(uri)
+            ) {
+                deferredMediaStoreUris.add(uri)
+                continue
+            }
+            when (val res = mediaStoreRepository.deleteMediaFile(uri)) {
+                is MediaDeleteResult.Deleted -> deletedSoFar.add(uri)
+                is MediaDeleteResult.RequiresConfirmation -> {
+                    val idx = uris.indexOf(uri)
+                    val remaining = if (idx >= 0 && idx + 1 < uris.size) uris.subList(idx + 1, uris.size) else emptyList()
+                    _pendingSystemDeleteConfirmation.value = PendingSystemDeleteConfirmation(
+                        intentSender = res.intentSender,
+                        pendingUris = res.uris,
+                        remainingUrisAfterThis = remaining + deferredMediaStoreUris,
+                        alreadyDeletedUris = deletedSoFar,
+                        isMediaStoreQFallback = res.isMediaStoreQFallback,
+                    )
+                    return
+                }
+                is MediaDeleteResult.Failed -> {
+                    lastFailure = res.reason
+                }
+            }
+        }
+
+        if (deferredMediaStoreUris.isNotEmpty()) {
+            when (val res = mediaStoreRepository.requestBatchMediaStoreDelete(deferredMediaStoreUris)) {
+                is MediaDeleteResult.Deleted -> deletedSoFar.addAll(deferredMediaStoreUris)
+                is MediaDeleteResult.RequiresConfirmation -> {
+                    _pendingSystemDeleteConfirmation.value = PendingSystemDeleteConfirmation(
+                        intentSender = res.intentSender,
+                        pendingUris = res.uris,
+                        remainingUrisAfterThis = emptyList(),
+                        alreadyDeletedUris = deletedSoFar,
+                        isMediaStoreQFallback = res.isMediaStoreQFallback,
+                    )
+                    return
+                }
+                is MediaDeleteResult.Failed -> {
+                    lastFailure = res.reason
+                }
+            }
+        }
+
+        if (deletedSoFar.isNotEmpty()) {
+            finalizeDeletedUris(deletedSoFar)
+            val failedCount = uris.size - (deletedSoFar.size - alreadyDeleted.size)
+            _statusFeedback.value = if (failedCount > 0 && lastFailure != null) {
+                "Deleted ${deletedSoFar.size} item(s). $lastFailure"
+            } else {
+                "Deleted ${deletedSoFar.size} file(s)"
+            }
+        } else if (lastFailure != null) {
+            _statusFeedback.value = lastFailure
+        }
+    }
+
+    fun onSystemDeleteAuthorizationResult(approved: Boolean) {
+        val pending = _pendingSystemDeleteConfirmation.value ?: return
+        _pendingSystemDeleteConfirmation.value = null
+
+        viewModelScope.launch {
+            _isDeletingMedia.value = true
+            try {
+                if (!approved) {
+                    if (pending.alreadyDeletedUris.isNotEmpty()) {
+                        finalizeDeletedUris(pending.alreadyDeletedUris)
+                    }
+                    _statusFeedback.value = "Deletion cancelled"
+                    return@launch
+                }
+
+                val newlyDeleted = mutableListOf<String>()
+                if (pending.isMediaStoreQFallback) {
+                    for (uri in pending.pendingUris) {
+                        if (mediaStoreRepository.finishQDeleteAfterAuthorization(uri)) {
+                            newlyDeleted.add(uri)
+                        }
+                    }
+                } else {
+                    for (uri in pending.pendingUris) {
+                        if (!mediaStoreRepository.isUriAccessible(uri)) {
+                            newlyDeleted.add(uri)
+                        }
+                    }
+                }
+
+                val combinedDeleted = pending.alreadyDeletedUris + newlyDeleted
+                if (pending.remainingUrisAfterThis.isNotEmpty()) {
+                    executeDeleteBatch(pending.remainingUrisAfterThis, combinedDeleted)
+                } else if (combinedDeleted.isNotEmpty()) {
+                    finalizeDeletedUris(combinedDeleted)
+                    _statusFeedback.value = "Deleted ${combinedDeleted.size} file(s)"
+                } else {
+                    _statusFeedback.value = "Unable to delete selected file(s)"
+                }
+            } finally {
+                _isDeletingMedia.value = false
+            }
+        }
+    }
+
+    private suspend fun finalizeDeletedUris(deletedUris: List<String>) {
+        val verified = deletedUris.filter { !mediaStoreRepository.isUriAccessible(it) }.distinct()
+        if (verified.isEmpty()) return
+        val verifiedSet = verified.toSet()
+
+        withContext(Dispatchers.IO) {
+            val subtitleDao = app.database.externalSubtitleDao()
+            verified.forEach { uri ->
+                favoritesRepository.removeFavorite(uri)
+                historyRepository.removeFromHistory(uri)
+                playlistManager.removeMediaFromAllPlaylists(uri)
+                historyRepository.deleteBookmarksForVideo(uri)
+                subtitleDao.clearSubtitle(uri)
+            }
+        }
+
+        mediaScanner.removeUrisImmediately(verifiedSet)
+        playbackStateManager.onMediaDeleted(verifiedSet)
+        videoPlaybackManager.onMediaDeleted(verifiedSet)
+        mediaScanner.rescanLibrary()
+    }
+
     fun createPlaylist(name: String, onCreated: ((Long) -> Unit)? = null) {
         viewModelScope.launch {
             val id = playlistManager.createPlaylist(name)
@@ -296,9 +535,13 @@ class ZyroViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun addSafFolder(treeUri: Uri) {
-        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+        val rwFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         runCatching {
-            app.contentResolver.takePersistableUriPermission(treeUri, flags)
+            app.contentResolver.takePersistableUriPermission(treeUri, rwFlags)
+        }.onFailure {
+            runCatching {
+                app.contentResolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
         }
         viewModelScope.launch {
             val doc = DocumentFile.fromTreeUri(app, treeUri)

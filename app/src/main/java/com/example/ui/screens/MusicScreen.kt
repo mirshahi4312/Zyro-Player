@@ -2,7 +2,9 @@ package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,6 +26,7 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.Folder
@@ -67,6 +70,8 @@ import com.example.domain.model.SortOrder
 import com.example.ui.components.AddToPlaylistDialog
 import com.example.ui.components.AudioArtworkView
 import com.example.ui.components.EmptyMediaState
+import com.example.ui.components.MediaContextAction
+import com.example.ui.components.MediaContextActionDialog
 import com.example.ui.components.PermissionAccessBanner
 import com.example.ui.components.SortPickerDialog
 import com.example.ui.viewmodel.ZyroViewModel
@@ -98,6 +103,7 @@ fun MusicScreen(
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var showSortDialog by remember { mutableStateOf(false) }
     var playlistTargetAudio by remember { mutableStateOf<AudioItem?>(null) }
+    var contextTargetAudio by remember { mutableStateOf<Pair<Int, AudioItem>?>(null) }
 
     val sortField = MediaSortField.fromId(settings.defaultSortField)
     val sortOrder = SortOrder.fromId(settings.defaultSortOrder)
@@ -478,6 +484,8 @@ fun MusicScreen(
                             onToggleFavorite = { viewModel.toggleFavoriteAudio(track) },
                             onShare = { Formatters.shareMediaUri(context, track.contentUri, track.mimeType, track.title) },
                             onViewInfo = { viewModel.loadTechnicalInfoForAudio(track) },
+                            onDelete = { viewModel.requestDeleteAudio(track) },
+                            onLongClick = { contextTargetAudio = idx to track },
                         )
                     }
                 }
@@ -508,6 +516,48 @@ fun MusicScreen(
                 playlistTargetAudio = null
             },
             onDismiss = { playlistTargetAudio = null },
+        )
+    }
+
+    contextTargetAudio?.let { (idx, track) ->
+        val isFav = favoriteUris.contains(track.contentUri)
+        MediaContextActionDialog(
+            title = track.title,
+            subtitle = "${track.artist} · ${track.album}",
+            actions = listOf(
+                MediaContextAction("Play", Icons.Rounded.PlayArrow) {
+                    viewModel.playbackStateManager.playAudioQueue(activeTrackList, idx)
+                    onOpenAudioPlayer()
+                },
+                MediaContextAction("Play Next", Icons.Rounded.QueueMusic) {
+                    viewModel.playbackStateManager.playNext(track)
+                    viewModel.showStatus("Queued next: ${track.title}")
+                },
+                MediaContextAction("Add to Queue", Icons.AutoMirrored.Rounded.PlaylistAdd) {
+                    viewModel.playbackStateManager.addToQueue(track)
+                    viewModel.showStatus("Added to queue: ${track.title}")
+                },
+                MediaContextAction("Add to Playlist", Icons.AutoMirrored.Rounded.PlaylistPlay) {
+                    playlistTargetAudio = track
+                },
+                MediaContextAction(
+                    if (isFav) "Remove Favorite" else "Add to Favorites",
+                    if (isFav) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                ) { viewModel.toggleFavoriteAudio(track) },
+                MediaContextAction("Share", Icons.Rounded.Share) {
+                    Formatters.shareMediaUri(context, track.contentUri, track.mimeType, track.title)
+                },
+                MediaContextAction("Information", Icons.Rounded.Info) {
+                    viewModel.loadTechnicalInfoForAudio(track)
+                },
+                MediaContextAction(
+                    label = "Delete",
+                    icon = Icons.Rounded.DeleteOutline,
+                    isDestructive = true,
+                    testTag = "audio_context_delete",
+                ) { viewModel.requestDeleteAudio(track) },
+            ),
+            onDismiss = { contextTargetAudio = null },
         )
     }
 }
@@ -568,25 +618,28 @@ private fun CollectionRow(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun AudioTrackRow(
     track: AudioItem,
     isCurrent: Boolean,
     isFavorite: Boolean,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
     onPlayNext: () -> Unit,
     onAddToQueue: () -> Unit,
     onAddToPlaylist: () -> Unit,
     onToggleFavorite: () -> Unit,
     onShare: () -> Unit,
     onViewInfo: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
 
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick),
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
         shape = MaterialTheme.shapes.medium,
         color = if (isCurrent) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
         border = BorderStroke(
@@ -664,9 +717,15 @@ private fun AudioTrackRow(
                         onClick = { menuExpanded = false; onShare() },
                     )
                     DropdownMenuItem(
-                        text = { Text("File Info") },
+                        text = { Text("Information") },
                         leadingIcon = { Icon(Icons.Rounded.Info, null) },
                         onClick = { menuExpanded = false; onViewInfo() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+                        leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error) },
+                        onClick = { menuExpanded = false; onDelete() },
+                        modifier = Modifier.testTag("audio_menu_delete"),
                     )
                 }
             }

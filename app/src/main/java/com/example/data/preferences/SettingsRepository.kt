@@ -42,6 +42,8 @@ data class UserSettings(
     val hiddenFolders: Set<String> = emptySet(),
     val activeQueueIndex: Int = 0,
     val activeQueuePositionMs: Long = 0L,
+    val sleepTimerWallDeadlineMs: Long = 0L,
+    val sleepTimerDurationMs: Long = 0L,
 )
 
 class SettingsRepository(private val context: Context) {
@@ -69,6 +71,8 @@ class SettingsRepository(private val context: Context) {
         val HIDDEN_FOLDERS = stringSetPreferencesKey("hidden_folders")
         val ACTIVE_QUEUE_INDEX = intPreferencesKey("active_queue_index")
         val ACTIVE_QUEUE_POSITION_MS = longPreferencesKey("active_queue_position_ms")
+        val SLEEP_TIMER_WALL_DEADLINE_MS = longPreferencesKey("sleep_timer_wall_deadline_ms")
+        val SLEEP_TIMER_DURATION_MS = longPreferencesKey("sleep_timer_duration_ms")
     }
 
     val settingsFlow: Flow<UserSettings> = context.zyroDataStore.data
@@ -103,6 +107,8 @@ class SettingsRepository(private val context: Context) {
                 hiddenFolders = prefs[Keys.HIDDEN_FOLDERS] ?: emptySet(),
                 activeQueueIndex = prefs[Keys.ACTIVE_QUEUE_INDEX] ?: 0,
                 activeQueuePositionMs = prefs[Keys.ACTIVE_QUEUE_POSITION_MS] ?: 0L,
+                sleepTimerWallDeadlineMs = prefs[Keys.SLEEP_TIMER_WALL_DEADLINE_MS] ?: 0L,
+                sleepTimerDurationMs = prefs[Keys.SLEEP_TIMER_DURATION_MS] ?: 0L,
             )
         }
 
@@ -139,6 +145,16 @@ class SettingsRepository(private val context: Context) {
     suspend fun saveQueueState(index: Int, positionMs: Long) = edit {
         it[Keys.ACTIVE_QUEUE_INDEX] = index.coerceAtLeast(0)
         it[Keys.ACTIVE_QUEUE_POSITION_MS] = positionMs.coerceAtLeast(0L)
+    }
+
+    suspend fun saveSleepTimer(wallDeadlineMs: Long, durationMs: Long) = edit {
+        it[Keys.SLEEP_TIMER_WALL_DEADLINE_MS] = wallDeadlineMs.coerceAtLeast(0L)
+        it[Keys.SLEEP_TIMER_DURATION_MS] = durationMs.coerceAtLeast(0L)
+    }
+
+    suspend fun clearSleepTimer() = edit {
+        it[Keys.SLEEP_TIMER_WALL_DEADLINE_MS] = 0L
+        it[Keys.SLEEP_TIMER_DURATION_MS] = 0L
     }
 
     private suspend inline fun edit(crossinline block: (androidx.datastore.preferences.core.MutablePreferences) -> Unit) {
